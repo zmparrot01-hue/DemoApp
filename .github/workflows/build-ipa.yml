@@ -22,6 +22,7 @@ jobs:
 
       - name: Build (unsigned, device SDK)
         run: |
+          set +e
           xcodebuild \
             -project MusicPlayer.xcodeproj \
             -scheme MusicPlayer \
@@ -31,7 +32,23 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            clean build
+            clean build > build.log 2>&1
+          STATUS=$?
+          echo "xcodebuild exit code: $STATUS"
+          echo "===== ERROR LINES ====="
+          grep -nE "error:|fatal error:|** BUILD FAILED **" build.log | head -60 || true
+          echo "===== TAIL ====="
+          tail -30 build.log
+          exit $STATUS
+
+      - name: Annotate compile errors
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            grep -E "error:|fatal error:" build.log | head -30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+          fi
 
       - name: Package IPA manually
         run: |

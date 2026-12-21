@@ -19,7 +19,7 @@ class AppState: ObservableObject {
     @Published var isPlaying: Bool = false
     @Published var progress: Double = 0          // 0...1
     @Published var playedSeconds: Int = 0
-    @Published var volume: Float = 0.7
+    @Published var volume: Double = 0.7
     @Published var isShuffle: Bool = false
 
     // 自动停止
@@ -92,7 +92,7 @@ class AppState: ObservableObject {
         // 真实音频文件存在时尝试播放
         if let name = song.fileName, let url = documentsURL()?.appendingPathComponent(name) {
             try? player = AVAudioPlayer(contentsOf: url)
-            player?.volume = volume
+            player?.volume = Float(volume)
             player?.play()
         }
     }
@@ -130,9 +130,9 @@ class AppState: ObservableObject {
         player?.currentTime = Double(playedSeconds)
     }
 
-    func setVolume(_ value: Float) {
+    func setVolume(_ value: Double) {
         volume = value
-        player?.volume = value
+        player?.volume = Float(value)
     }
 
     private func setupProgressTimer() {
