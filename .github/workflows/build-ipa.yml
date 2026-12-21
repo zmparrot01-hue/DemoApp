@@ -1,0 +1,54 @@
+name: Build Unsigned IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build & Package IPA
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Verify project & scheme
+        run: xcodebuild -project HabitTracker.xcodeproj -list
+
+      - name: Build (unsigned, device SDK)
+        run: |
+          xcodebuild \
+            -project HabitTracker.xcodeproj \
+            -scheme HabitTracker \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build
+
+      - name: Package IPA manually
+        run: |
+          APP="build/DerivedData/Build/Products/Release-iphoneos/HabitTracker.app"
+          if [ ! -d "$APP" ]; then
+            echo "App bundle not found at $APP"
+            exit 1
+          fi
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          cd build/ipa
+          zip -qry ../HabitTracker-unsigned.ipa Payload
+          ls -lh ../HabitTracker-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HabitTracker-unsigned-ipa
+          path: build/HabitTracker-unsigned.ipa
+          if-no-files-found: error
