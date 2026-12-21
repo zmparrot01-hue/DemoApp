@@ -37,7 +37,7 @@ MusicPlayer/
 
 push 到 main 后，GitHub Actions（`macos-latest`）自动编译并产出 IPA，在 Actions 运行详情页底部 Artifacts 下载 `MusicPlayer-unsigned-ipa`。
 
-> 说明：`macos-14` 标签在部分账号会被秒级取消，本工程使用已验证可成功的 `macos-latest`。
+> 说明：本工程使用 `macos-15-intel`（Intel 架构 macOS runner，14GB 内存）。`macos-latest` 指向 arm64（M1）机器，免费额度容易因容量不足长时间排队或被取消；Intel runner 是独立容量池，分配成功率更高。
 
 ## 功能说明
 
