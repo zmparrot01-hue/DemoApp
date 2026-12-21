@@ -1,0 +1,54 @@
+name: Build Unsigned IPA
+
+on:
+  push:
+    branches: [ main, master, music-player ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build & Package IPA
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Verify project & scheme
+        run: xcodebuild -project MusicPlayer.xcodeproj -list
+
+      - name: Build (unsigned, device SDK)
+        run: |
+          xcodebuild \
+            -project MusicPlayer.xcodeproj \
+            -scheme MusicPlayer \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build
+
+      - name: Package IPA manually
+        run: |
+          APP="build/DerivedData/Build/Products/Release-iphoneos/MusicPlayer.app"
+          if [ ! -d "$APP" ]; then
+            echo "App bundle not found at $APP"
+            exit 1
+          fi
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          cd build/ipa
+          zip -qry ../MusicPlayer-unsigned.ipa Payload
+          ls -lh ../MusicPlayer-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusicPlayer-unsigned-ipa
+          path: build/MusicPlayer-unsigned.ipa
+          if-no-files-found: error
