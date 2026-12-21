@@ -36,6 +36,14 @@ class AppState: ObservableObject {
     @Published var showCategoryPickerForImport = false
     @Published var toastMessage: String = ""
 
+    // WebDAV
+    @Published var webdavLoadingCategoryId: UUID? = nil
+    @Published var webdavLoadProgress: Double = 0
+    @Published var webdavError: String = ""
+
+    /// remoteURL -> 本地缓存文件路径
+    var webdavCacheMap: [String: String] = [:]
+
     let lanServer = LANServer()
 
     // 音频引擎
@@ -86,8 +94,82 @@ class AppState: ObservableObject {
     func addCategory(name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        categories.append(Category(name: trimmed))
+        categories.append(Category(name: trimmed, source: .local))
         save()
+    }
+
+    /// 新建 WebDAV 分类（返回新建分类 id 与连接结果）
+    func addWebDAVCategory(name: String, config: WebDAVConfig,
+                           completion: @escaping (Bool, UUID?, String) -> Void) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            completion(false, nil, "分类名称不能为空")
+            return
+        }
+        WebDAVService.testConnection(config: config) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                switch result {
+                case .success:
+                    let cat = Category(name: trimmed, source: .webdav, webdav: config)
+                    self.categories.append(cat)
+                    self.save()
+                    completion(true, cat.id, "连接成功")
+                    // 连接成功后自动加载目录音频
+                    self.loadWebDAVCategory(cat.id)
+                case .failure(let err):
+                    completion(false, nil, err.localizedDescription)
+                }
+            }
+        }
+    }
+
+    /// 重新测试并加载某个 WebDAV 分类
+    func reloadWebDAVCategory(_ id: UUID) {
+        loadWebDAVCategory(id)
+    }
+
+    /// 加载 WebDAV 目录下的音频文件到分类
+    func loadWebDAVCategory(_ id: UUID) {
+        guard let cat = categories.first(where: { $0.id == id }),
+              cat.source == .webdav, let config = cat.webdav else { return }
+        webdavLoadingCategoryId = id
+        webdavLoadProgress = 0
+        webdavError = ""
+
+        WebDAVService.listAudioFiles(config: config) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.webdavLoadingCategoryId = nil
+                switch result {
+                case .failure(let err):
+                    self.webdavError = err.localizedDescription
+                    self.toastMessage = "WebDAV 加载失败：\(err.localizedDescription)"
+                case .success(let items):
+                    guard let idx = self.categories.firstIndex(where: { $0.id == id }) else { return }
+                    // 用远端 URL 作为唯一标识，避免重复加载
+                    let existing = Set(self.categories[idx].songs.compactMap { $0.remoteURL })
+                    var newSongs: [Song] = []
+                    for item in items {
+                        let urlString = WebDAVService.remoteURLString(for: item, config: config)
+                        if existing.contains(urlString) { continue }
+                        let name = (item.name as NSString).deletingPathExtension
+                        let song = Song(
+                            title: name,
+                            artist: "WebDAV",
+                            album: cat.name,
+                            duration: 0,
+                            quality: "WebDAV · 网络音频",
+                            remoteURL: urlString
+                        )
+                        newSongs.append(song)
+                    }
+                    self.categories[idx].songs = newSongs
+                    self.save()
+                    self.toastMessage = "已加载 \(newSongs.count) 首网络音频"
+                }
+            }
+        }
     }
 
     /// 删除分类：仅当分类下没有音乐时允许
@@ -236,20 +318,43 @@ class AppState: ObservableObject {
         durationSeconds = song.duration
         isPlaying = true
 
+        if let remote = song.remoteURL, let config = webdavConfig(for: song) {
+            // WebDAV 网络音频：优先用已缓存文件，否则下载
+            if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
+                playLocalFile(URL(fileURLWithPath: cached), fallbackDuration: song.duration)
+            } else {
+                player = nil
+                webdavLoadProgress = 0
+                toastMessage = "正在加载网络音频…"
+                let item = WebDAVItem(name: (remote as NSString).lastPathComponent,
+                                      href: remote, size: 0, isDirectory: false)
+                WebDAVService.download(item: item, config: config,
+                                       progress: { [weak self] p in
+                                           DispatchQueue.main.async { self?.webdavLoadProgress = p }
+                                       },
+                                       completion: { [weak self] result in
+                                           DispatchQueue.main.async {
+                                               guard let self = self else { return }
+                                               // 只处理仍是当前歌曲的请求
+                                               guard self.currentSong?.id == song.id else { return }
+                                               switch result {
+                                               case .success(let localURL):
+                                                   self.webdavCacheMap[remote] = localURL.path
+                                                   self.playLocalFile(localURL, fallbackDuration: song.duration)
+                                               case .failure(let err):
+                                                   self.isPlaying = false
+                                                   self.toastMessage = "加载失败：\(err.localizedDescription)"
+                                               }
+                                           }
+                                       })
+            }
+            return
+        }
+
         if let name = song.fileName {
             let url = importedDir.appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: url.path) {
-                do {
-                    let p = try AVAudioPlayer(contentsOf: url)
-                    p.volume = Float(volume)
-                    p.prepareToPlay()
-                    p.play()
-                    player = p
-                    durationSeconds = p.duration > 0 ? p.duration : song.duration
-                } catch {
-                    player = nil
-                    toastMessage = "无法播放该文件：\(error.localizedDescription)"
-                }
+                playLocalFile(url, fallbackDuration: song.duration)
             } else {
                 player = nil
                 toastMessage = "文件不存在，可能已被删除"
@@ -257,6 +362,30 @@ class AppState: ObservableObject {
         } else {
             player = nil
         }
+    }
+
+    private func playLocalFile(_ url: URL, fallbackDuration: Double) {
+        do {
+            let p = try AVAudioPlayer(contentsOf: url)
+            p.volume = Float(volume)
+            p.prepareToPlay()
+            p.play()
+            player = p
+            durationSeconds = p.duration > 0 ? p.duration : fallbackDuration
+        } catch {
+            player = nil
+            toastMessage = "无法播放该文件：\(error.localizedDescription)"
+        }
+    }
+
+    /// 找到某首歌所属的 WebDAV 分类配置
+    private func webdavConfig(for song: Song) -> WebDAVConfig? {
+        for cat in categories where cat.source == .webdav {
+            if cat.songs.contains(where: { $0.id == song.id }) {
+                return cat.webdav
+            }
+        }
+        return nil
     }
 
     func togglePlay() {
@@ -432,7 +561,8 @@ class AppState: ObservableObject {
             customHours: customHours,
             volume: volume,
             isShuffle: isShuffle,
-            repeatMode: repeatMode
+            repeatMode: repeatMode,
+            webdavCacheMap: webdavCacheMap
         ))
         UserDefaults.standard.set(data, forKey: saveKey)
     }
@@ -447,6 +577,7 @@ class AppState: ObservableObject {
             volume = snap.volume
             isShuffle = snap.isShuffle
             repeatMode = snap.repeatMode
+            webdavCacheMap = snap.webdavCacheMap
         }
         // 不再初始化任何虚假分类 / 歌曲
         if autoStop.enabled, let date = autoStop.stopDate {
@@ -465,4 +596,34 @@ private struct StateSnapshot: Codable {
     var volume: Double
     var isShuffle: Bool
     var repeatMode: RepeatMode
+    var webdavCacheMap: [String: String]
+
+    enum CodingKeys: String, CodingKey {
+        case categories, currentCategoryId, autoStop, customHours, volume, isShuffle, repeatMode, webdavCacheMap
+    }
+
+    init(categories: [Category], currentCategoryId: UUID?, autoStop: AutoStopState,
+         customHours: Int, volume: Double, isShuffle: Bool, repeatMode: RepeatMode,
+         webdavCacheMap: [String: String]) {
+        self.categories = categories
+        self.currentCategoryId = currentCategoryId
+        self.autoStop = autoStop
+        self.customHours = customHours
+        self.volume = volume
+        self.isShuffle = isShuffle
+        self.repeatMode = repeatMode
+        self.webdavCacheMap = webdavCacheMap
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        categories = (try? c.decode([Category].self, forKey: .categories)) ?? []
+        currentCategoryId = try? c.decode(UUID.self, forKey: .currentCategoryId)
+        autoStop = (try? c.decode(AutoStopState.self, forKey: .autoStop)) ?? .disabled
+        customHours = (try? c.decode(Int.self, forKey: .customHours)) ?? 3
+        volume = (try? c.decode(Double.self, forKey: .volume)) ?? 0.7
+        isShuffle = (try? c.decode(Bool.self, forKey: .isShuffle)) ?? false
+        repeatMode = (try? c.decode(RepeatMode.self, forKey: .repeatMode)) ?? .off
+        webdavCacheMap = (try? c.decode([String: String].self, forKey: .webdavCacheMap)) ?? [:]
+    }
 }

@@ -24,6 +24,11 @@
 	<true/>
 	<key>UILaunchScreen</key>
 	<dict/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>慕音需要在局域网内提供音乐上传服务，请允许本地网络访问。</string>
 	<key>NSBonjourServices</key>

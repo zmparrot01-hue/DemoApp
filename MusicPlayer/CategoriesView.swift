@@ -2,7 +2,7 @@
 //  CategoriesView.swift
 //  MusicPlayer
 //
-//  音乐分类：进入分类列表、多选删除歌曲、空分类才可删除
+//  音乐分类：本地/WebDAV 分类、进入列表、多选删除歌曲、空分类才可删除
 //
 
 import SwiftUI
@@ -10,7 +10,6 @@ import SwiftUI
 struct CategoriesView: View {
     @EnvironmentObject var state: AppState
     @State private var showNewCategory = false
-    @State private var newName = ""
     @State private var enteredCategoryId: UUID? = nil
 
     private var enteredBinding: Binding<Bool> {
@@ -78,8 +77,12 @@ struct CategoriesView: View {
                             CategoryRow(
                                 category: cat,
                                 isCurrent: state.currentCategoryId == cat.id,
+                                isLoading: state.webdavLoadingCategoryId == cat.id,
                                 onTap: { enteredCategoryId = cat.id },
                                 onEnter: { state.enterCategory(cat.id) },
+                                onReload: {
+                                    if cat.source == .webdav { state.reloadWebDAVCategory(cat.id) }
+                                },
                                 onDelete: {
                                     let ok = state.deleteCategory(cat.id)
                                     if ok { state.toastMessage = "分类「\(cat.name)」已删除" }
@@ -93,7 +96,7 @@ struct CategoriesView: View {
                         HStack(spacing: 8) {
                             Image(systemName: "plus").foregroundStyle(Theme.accent)
                             Text("新建分类").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                            Text("用于存放之后上传的音乐").font(.caption).foregroundStyle(Theme.sub)
+                            Text("本地分类或 WebDAV 分类库").font(.caption).foregroundStyle(Theme.sub)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 16)
@@ -117,32 +120,198 @@ struct CategoriesView: View {
     }
 
     private var newCategorySheet: some View {
+        NewCategorySheet()
+            .environmentObject(state)
+    }
+}
+
+// MARK: - 新建分类（选择类型 + WebDAV 配置）
+private struct NewCategorySheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) var dismiss
+
+    @State private var name = ""
+    @State private var type: CategorySource = .local
+    @State private var host = ""
+    @State private var port = "80"
+    @State private var path = "/"
+    @State private var username = ""
+    @State private var password = ""
+    @State private var useHTTPS = false
+    @State private var testing = false
+    @State private var resultMessage = ""
+
+    var body: some View {
         NavigationStack {
             ZStack {
                 Theme.bg.ignoresSafeArea()
-                VStack(spacing: 20) {
-                    TextField("分类名称，例如：健身", text: $newName)
-                        .padding(14)
-                        .background(Theme.card)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .foregroundStyle(.white)
-                    Button {
-                        state.addCategory(name: newName)
-                        newName = ""
-                        showNewCategory = false
-                    } label: {
-                        Text("创建分类").font(.headline).foregroundStyle(.white)
+                ScrollView {
+                    VStack(spacing: 18) {
+                        // 分类名称
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("分类名称").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                            TextField("例如：健身 / 客厅音乐库", text: $name)
+                                .padding(14).background(Theme.card)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .foregroundStyle(.white)
+                        }
+
+                        // 类型选择
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("分类类型").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                            HStack(spacing: 10) {
+                                typeButton(t: .local, title: "本地分类", icon: "folder.fill")
+                                typeButton(t: .webdav, title: "WebDAV 分类库", icon: "server.rack")
+                            }
+                        }
+
+                        if type == .webdav {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    Text("WebDAV 设置").font(.headline).foregroundStyle(.white)
+                                    Spacer()
+                                }
+
+                                field("主机地址", text: $host, placeholder: "192.168.1.100 或 dav.example.com")
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text("端口").font(.caption).foregroundStyle(Theme.sub)
+                                        TextField("80", text: $port)
+                                            .keyboardType(.numberPad)
+                                            .padding(12).background(Theme.card)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                            .foregroundStyle(.white)
+                                    }
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text("路径").font(.caption).foregroundStyle(Theme.sub)
+                                        TextField("/", text: $path)
+                                            .padding(12).background(Theme.card)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
+                                field("登录用户名", text: $username, placeholder: "用户名（可留空）")
+                                secureField("登录密码", text: $password, placeholder: "密码（可留空）")
+
+                                Toggle("使用 HTTPS", isOn: $useHTTPS)
+                                    .foregroundStyle(.white)
+                                    .padding(12).background(Theme.card)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                                Text("将连接到 \(previewURL)")
+                                    .font(.caption).foregroundStyle(Theme.accent)
+                                    .lineLimit(1)
+                            }
+                            .padding(14)
+                            .background(Theme.card2.opacity(0.5))
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
+
+                        // 结果提示
+                        if !resultMessage.isEmpty {
+                            HStack(spacing: 8) {
+                                Image(systemName: resultMessage.hasPrefix("成功") ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .foregroundStyle(resultMessage.hasPrefix("成功") ? Theme.green : Theme.red)
+                                Text(resultMessage).font(.caption).foregroundStyle(.white)
+                            }
+                            .padding(12).background(Theme.card)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+
+                        // 创建按钮
+                        Button {
+                            createCategory()
+                        } label: {
+                            HStack {
+                                if testing { ProgressView().tint(.white) }
+                                Text(type == .webdav ? "连接并创建分类库" : "创建分类")
+                                    .font(.headline)
+                            }
+                            .foregroundStyle(.white)
                             .frame(maxWidth: .infinity).padding(.vertical, 14)
                             .background(Theme.gradient()).clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
+                        .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || testing)
                     }
-                    Spacer()
+                    .padding(20)
                 }
-                .padding(20)
-                .navigationTitle("新建分类")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { showNewCategory = false }.foregroundStyle(Theme.sub)
+            }
+            .navigationTitle("新建分类")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }.foregroundStyle(Theme.sub)
+                }
+            }
+        }
+    }
+
+    private var previewURL: String {
+        let scheme = useHTTPS ? "https" : "http"
+        var p = path.isEmpty ? "/" : path
+        if !p.hasPrefix("/") { p = "/" + p }
+        return "\(scheme)://\(host.isEmpty ? "主机" : host):\(port)\(p)"
+    }
+
+    private func typeButton(t: CategorySource, title: String, icon: String) -> some View {
+        Button {
+            type = t
+            resultMessage = ""
+        } label: {
+            VStack(spacing: 6) {
+                Image(systemName: icon).font(.title3)
+                Text(title).font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(type == t ? .white : Theme.sub)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+            .background(type == t ? AnyShapeStyle(Theme.gradient()) : AnyShapeStyle(Theme.card))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func field(_ label: String, text: Binding<String>, placeholder: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label).font(.caption).foregroundStyle(Theme.sub)
+            TextField(placeholder, text: text)
+                .padding(12).background(Theme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .foregroundStyle(.white)
+        }
+    }
+
+    private func secureField(_ label: String, text: Binding<String>, placeholder: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label).font(.caption).foregroundStyle(Theme.sub)
+            SecureField(placeholder, text: text)
+                .padding(12).background(Theme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .foregroundStyle(.white)
+        }
+    }
+
+    private func createCategory() {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if type == .local {
+            state.addCategory(name: trimmed)
+            dismiss()
+        } else {
+            testing = true
+            resultMessage = ""
+            let config = WebDAVConfig(host: host.trimmingCharacters(in: .whitespaces),
+                                      port: Int(port) ?? 80,
+                                      path: path.trimmingCharacters(in: .whitespaces),
+                                      username: username,
+                                      password: password,
+                                      useHTTPS: useHTTPS)
+            state.addWebDAVCategory(name: trimmed, config: config) { ok, _, msg in
+                DispatchQueue.main.async {
+                    testing = false
+                    resultMessage = (ok ? "成功：" : "") + msg
+                    if ok {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { dismiss() }
                     }
                 }
             }
@@ -150,7 +319,7 @@ struct CategoriesView: View {
     }
 }
 
-// 分类音乐列表：多选删除
+// MARK: - 分类音乐列表：多选删除 / WebDAV 重新加载
 struct CategorySongsView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) var dismiss
@@ -160,6 +329,8 @@ struct CategorySongsView: View {
 
     private var category: Category? { state.categories.first { $0.id == categoryId } }
     private var songs: [Song] { category?.songs ?? [] }
+    private var isWebDAV: Bool { category?.source == .webdav }
+    private var isLoading: Bool { state.webdavLoadingCategoryId == categoryId }
 
     var body: some View {
         ZStack {
@@ -174,15 +345,32 @@ struct CategorySongsView: View {
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(category?.name ?? "分类").font(.title3.bold()).foregroundStyle(.white)
-                        Text("\(songs.count) 首歌曲").font(.caption).foregroundStyle(Theme.sub)
+                        Text("\(songs.count) 首歌曲\(isWebDAV ? " · WebDAV" : "")")
+                            .font(.caption).foregroundStyle(Theme.sub)
                     }
                     Spacer()
+                    if isWebDAV {
+                        Button { state.reloadWebDAVCategory(categoryId) } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.title3).foregroundStyle(Theme.accent)
+                                .frame(width: 36, height: 36)
+                                .background(Theme.card).clipShape(Circle())
+                        }
+                    }
                     Button { editing.toggle(); selected.removeAll() } label: {
                         Text(editing ? "完成" : "选择")
                             .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.accent)
                     }
                 }
                 .padding(.horizontal, 20).padding(.vertical, 12)
+
+                if isLoading {
+                    VStack(spacing: 10) {
+                        ProgressView().tint(Theme.accent)
+                        Text("正在加载 WebDAV 目录…").font(.caption).foregroundStyle(Theme.sub)
+                    }
+                    .frame(maxWidth: .infinity).padding(.vertical, 20)
+                }
 
                 ScrollView {
                     LazyVStack(spacing: 10) {
@@ -192,10 +380,7 @@ struct CategorySongsView: View {
                                     Image(systemName: selected.contains(song.id) ? "checkmark.circle.fill" : "circle")
                                         .font(.title3)
                                         .foregroundStyle(selected.contains(song.id) ? Theme.accent : Theme.sub)
-                                        .onTapGesture {
-                                            if selected.contains(song.id) { selected.remove(song.id) }
-                                            else { selected.insert(song.id) }
-                                        }
+                                        .onTapGesture { toggleSelect(song.id) }
                                 }
                                 AlbumArt(title: song.title, image: state.artwork(for: song), size: 44)
                                 VStack(alignment: .leading, spacing: 3) {
@@ -203,6 +388,9 @@ struct CategorySongsView: View {
                                     Text(song.artist).font(.caption).foregroundStyle(Theme.sub)
                                 }
                                 Spacer()
+                                if song.remoteURL != nil {
+                                    Image(systemName: "cloud").font(.caption).foregroundStyle(Theme.accent)
+                                }
                                 Text(song.durationText).font(.caption.monospacedDigit()).foregroundStyle(Theme.sub)
                             }
                             .padding(12)
@@ -210,17 +398,22 @@ struct CategorySongsView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                if editing {
-                                    if selected.contains(song.id) { selected.remove(song.id) }
-                                    else { selected.insert(song.id) }
-                                } else {
-                                    state.play(song)
-                                }
+                                if editing { toggleSelect(song.id) }
+                                else { state.play(song) }
                             }
                         }
-                        if songs.isEmpty {
-                            Text("该分类还没有音乐").foregroundStyle(Theme.sub)
-                                .frame(maxWidth: .infinity).padding(.vertical, 50)
+                        if songs.isEmpty && !isLoading {
+                            VStack(spacing: 10) {
+                                Image(systemName: "music.note.list")
+                                    .font(.system(size: 40)).foregroundStyle(Theme.sub.opacity(0.6))
+                                Text(isWebDAV ? "目录中没有音频文件" : "该分类还没有音乐")
+                                    .font(.subheadline).foregroundStyle(Theme.sub)
+                                if isWebDAV {
+                                    Button("重新加载") { state.reloadWebDAVCategory(categoryId) }
+                                        .font(.caption).foregroundStyle(Theme.accent)
+                                }
+                            }
+                            .frame(maxWidth: .infinity).padding(.vertical, 50)
                         }
                     }
                     .padding(.horizontal, 20)
@@ -251,13 +444,19 @@ struct CategorySongsView: View {
             }
         }
     }
+
+    private func toggleSelect(_ id: UUID) {
+        if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
+    }
 }
 
 private struct CategoryRow: View {
     let category: Category
     let isCurrent: Bool
+    let isLoading: Bool
     let onTap: () -> Void
     let onEnter: () -> Void
+    let onReload: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -265,17 +464,28 @@ private struct CategoryRow: View {
             // 点击名称进入
             Button(action: onTap) {
                 HStack(spacing: 12) {
-                    Image(systemName: "folder.fill")
+                    Image(systemName: category.source == .webdav ? "server.rack" : "folder.fill")
                         .font(.title3).foregroundStyle(isCurrent ? Theme.accent : Theme.sub)
                         .frame(width: 34, height: 34)
                         .background(isCurrent ? Theme.accent.opacity(0.15) : Theme.card2)
                         .clipShape(RoundedRectangle(cornerRadius: 9))
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(category.name).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                        Text("\(category.songs.count) 首歌曲 · 点击进入").font(.caption).foregroundStyle(Theme.sub)
+                        HStack(spacing: 6) {
+                            Text(category.name).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                            if category.source == .webdav {
+                                Text("WebDAV").font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Theme.accent)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Theme.accent.opacity(0.12)).clipShape(Capsule())
+                            }
+                        }
+                        Text("\(category.songs.count) 首歌曲 · 点击进入")
+                            .font(.caption).foregroundStyle(Theme.sub)
                     }
                     Spacer()
-                    if isCurrent {
+                    if isLoading {
+                        ProgressView().tint(Theme.accent).scaleEffect(0.8)
+                    } else if isCurrent {
                         Text("已进入").font(.caption.weight(.semibold))
                             .foregroundStyle(Theme.green)
                             .padding(.horizontal, 9).padding(.vertical, 4)
@@ -284,6 +494,15 @@ private struct CategoryRow: View {
                 }
             }
             .buttonStyle(.plain)
+            // WebDAV 重新加载
+            if category.source == .webdav {
+                Button(action: onReload) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.subheadline).foregroundStyle(Theme.accent)
+                        .frame(width: 32, height: 32)
+                        .background(Theme.accent.opacity(0.1)).clipShape(Circle())
+                }
+            }
             // 设为当前
             Button(action: onEnter) {
                 Image(systemName: "arrow.right.circle")

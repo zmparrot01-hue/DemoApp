@@ -18,6 +18,7 @@
 		1B000000000000000000018 /* CategoriesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B000000000000000000028 /* CategoriesView.swift */; };
 		1B000000000000000000019 /* UploadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B000000000000000000029 /* UploadView.swift */; };
 		1B00000000000000000001B /* LANServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B00000000000000000002C /* LANServer.swift */; };
+		1B00000000000000000001D /* WebDAVService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B00000000000000000002D /* WebDAVService.swift */; };
 		1B00000000000000000001A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 1B00000000000000000002B /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -34,6 +35,7 @@
 		1B000000000000000000028 /* CategoriesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CategoriesView.swift; sourceTree = "<group>"; };
 		1B000000000000000000029 /* UploadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadView.swift; sourceTree = "<group>"; };
 		1B00000000000000000002C /* LANServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANServer.swift; sourceTree = "<group>"; };
+		1B00000000000000000002D /* WebDAVService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebDAVService.swift; sourceTree = "<group>"; };
 		1B00000000000000000002A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		1B00000000000000000002B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -79,6 +81,7 @@
 				1B000000000000000000028 /* CategoriesView.swift */,
 				1B000000000000000000029 /* UploadView.swift */,
 				1B00000000000000000002C /* LANServer.swift */,
+				1B00000000000000000002D /* WebDAVService.swift */,
 				1B00000000000000000002B /* Assets.xcassets */,
 				1B00000000000000000002A /* Info.plist */,
 			);
@@ -165,6 +168,7 @@
 				1B000000000000000000018 /* CategoriesView.swift in Sources */,
 				1B000000000000000000019 /* UploadView.swift in Sources */,
 				1B00000000000000000001B /* LANServer.swift in Sources */,
+				1B00000000000000000001D /* WebDAVService.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
