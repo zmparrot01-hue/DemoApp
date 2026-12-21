@@ -2,7 +2,7 @@
 //  QueueView.swift
 //  MusicPlayer
 //
-//  播放队列
+//  播放队列：默认显示全部音乐
 //
 
 import SwiftUI
@@ -18,48 +18,32 @@ struct QueueView: View {
                 HStack(alignment: .lastTextBaseline) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("播放队列").font(.title2.bold()).foregroundStyle(.white)
-                        Text("\(state.currentCategory?.name ?? "未进入分类") · \(state.currentSongs.count) 首歌曲")
+                        Text("全部音乐 · \(state.allSongs.count) 首歌曲")
                             .font(.caption).foregroundStyle(Theme.sub)
                     }
                     Spacer()
-                    Button { state.isShuffle.toggle() } label: {
-                        Label("随机播放", systemImage: "shuffle")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(state.isShuffle ? .white : Theme.accent)
-                            .padding(.horizontal, 12).padding(.vertical, 8)
-                            .background(state.isShuffle ? AnyShapeStyle(Theme.gradient()) : AnyShapeStyle(Theme.card2))
-                            .clipShape(Capsule())
-                    }
                 }
                 .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 12)
 
                 ScrollView {
                     LazyVStack(spacing: 10) {
-                        ForEach(Array(state.currentSongs.enumerated()), id: \.element.id) { idx, song in
+                        ForEach(Array(state.allSongs.enumerated()), id: \.element.id) { idx, song in
                             SongRow(song: song, index: idx + 1,
-                                    isCurrent: state.currentSong?.id == song.id)
+                                    isCurrent: state.currentSong?.id == song.id,
+                                    image: state.artwork(for: song))
+                                .contentShape(Rectangle())
                                 .onTapGesture { state.play(song) }
                         }
-                        if state.currentSongs.isEmpty {
-                            Text("当前分类还没有歌曲").foregroundStyle(Theme.sub)
-                                .frame(maxWidth: .infinity).padding(.vertical, 40)
-                        }
-
-                        // 查看全部
-                        Button { } label: {
-                            HStack {
-                                Text("查看全部 \(state.currentSongs.count) 首歌曲")
-                                Image(systemName: "chevron.down")
+                        if state.allSongs.isEmpty {
+                            VStack(spacing: 12) {
+                                Image(systemName: "music.note.list")
+                                    .font(.system(size: 44)).foregroundStyle(Theme.sub.opacity(0.6))
+                                Text("还没有音乐").font(.headline).foregroundStyle(.white)
+                                Text("前往「音乐导入」上传歌曲后即可播放")
+                                    .font(.caption).foregroundStyle(Theme.sub)
                             }
-                            .font(.subheadline).foregroundStyle(Theme.sub)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
-                            .background(Theme.card)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                        }.padding(.top, 4)
-
-                        // 自动停止快捷条
-                        AutoStopBanner { state.showAutoStop = true }
+                            .frame(maxWidth: .infinity).padding(.vertical, 60)
+                        }
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 16)
@@ -68,7 +52,8 @@ struct QueueView: View {
                 // 底部迷你播放器
                 if let song = state.currentSong {
                     HStack(spacing: 12) {
-                        AlbumArt(title: song.title, size: 46)
+                        AlbumArt(title: song.title, image: state.artwork(for: song), size: 46,
+                                 rotating: state.isPlaying)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(song.title).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                             Text(song.artist).font(.caption).foregroundStyle(Theme.sub)
@@ -93,6 +78,7 @@ private struct SongRow: View {
     let song: Song
     let index: Int
     let isCurrent: Bool
+    let image: UIImage?
 
     var body: some View {
         HStack(spacing: 12) {
@@ -105,7 +91,7 @@ private struct SongRow: View {
                 }
             }
             .frame(width: 24)
-            AlbumArt(title: song.title, size: 44)
+            AlbumArt(title: song.title, image: image, size: 44)
             VStack(alignment: .leading, spacing: 3) {
                 Text(song.title)
                     .font(.subheadline.weight(.semibold))
@@ -114,9 +100,6 @@ private struct SongRow: View {
             }
             Spacer()
             Text(song.durationText).font(.caption.monospacedDigit()).foregroundStyle(Theme.sub)
-            Button { } label: {
-                Image(systemName: "ellipsis").foregroundStyle(Theme.sub).font(.caption)
-            }
         }
         .padding(12)
         .background(isCurrent ? Theme.accent.opacity(0.12) : Theme.card)

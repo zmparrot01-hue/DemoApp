@@ -2,7 +2,7 @@
 //  UploadView.swift
 //  MusicPlayer
 //
-//  局域网音乐上传（未进入 / 已进入两态）
+//  音乐导入：局域网上传服务 + 本地文件导入
 //
 
 import SwiftUI
@@ -21,185 +21,219 @@ struct UploadView: View {
                     // 顶部
                     HStack(alignment: .lastTextBaseline) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("局域网音乐上传").font(.title2.bold()).foregroundStyle(.white)
+                            Text("音乐导入").font(.title2.bold()).foregroundStyle(.white)
                             Text("同一 Wi-Fi 下从电脑浏览器上传")
                                 .font(.caption).foregroundStyle(Theme.sub)
                         }
                         Spacer()
-                        Label("已连接", systemImage: "wifi")
-                            .font(.caption.weight(.semibold)).foregroundStyle(Theme.green)
+                        Label(state.lanServer.isRunning ? "服务已开启" : "服务未开启",
+                              systemImage: state.lanServer.isRunning ? "wifi" : "wifi.slash")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(state.lanServer.isRunning ? Theme.green : Theme.sub)
                     }
 
-                    // 三步进度
+                    // 当前分类（点击切换）
+                    Button { state.showCategoryPickerForImport = true } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "folder.fill").foregroundStyle(state.hasEnteredCategory ? Theme.accent : Theme.sub)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("当前分类 · 点击切换").font(.caption).foregroundStyle(Theme.sub)
+                                Text(state.currentCategory?.name ?? "尚未选择分类")
+                                    .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(Theme.sub)
+                        }
+                        .padding(14)
+                        .background(Theme.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+
+                    // 局域网服务卡片
                     VStack(spacing: 14) {
-                        stepRow(step: 1, title: "新建分类",
-                                status: "已完成", done: true)
-                        stepRow(step: 2, title: "进入分类",
-                                status: state.hasEnteredCategory ? "已完成" : "待完成",
-                                done: state.hasEnteredCategory)
-                        stepRow(step: 3, title: "上传音乐",
-                                status: state.hasEnteredCategory ? "可上传" : "未解锁",
-                                done: state.hasEnteredCategory)
+                        HStack {
+                            Image(systemName: "server.rack").foregroundStyle(Theme.accent)
+                            Text("局域网上传服务").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                            Spacer()
+                            if state.lanServer.isRunning {
+                                Circle().fill(Theme.green).frame(width: 8, height: 8)
+                            }
+                        }
+
+                        // 动态局域网地址
+                        HStack(spacing: 10) {
+                            Image(systemName: "network").foregroundStyle(Theme.sub)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("局域网地址").font(.caption).foregroundStyle(Theme.sub)
+                                Text(state.lanServer.serverURL)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Theme.accent)
+                                    .textSelection(.enabled)
+                            }
+                            Spacer()
+                            Button {
+                                UIPasteboard.general.string = state.lanServer.serverURL
+                                copied = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                            } label: {
+                                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                    .foregroundStyle(Theme.sub)
+                            }
+                        }
+                        .padding(12)
+                        .background(Theme.card2)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                        // 开启/关闭服务
+                        Button {
+                            if state.lanServer.isRunning { state.lanServer.stop() }
+                            else { state.lanServer.start() }
+                        } label: {
+                            HStack {
+                                Image(systemName: state.lanServer.isRunning ? "stop.circle" : "play.circle.fill")
+                                Text(state.lanServer.isRunning ? "关闭服务" : "开启服务")
+                            }
+                            .font(.headline).foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(state.lanServer.isRunning ? AnyShapeStyle(Theme.red) : AnyShapeStyle(Theme.gradient()))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
+
+                        Text(state.lanServer.lastMessage.isEmpty
+                             ? "开启后，同一 Wi-Fi 的设备用浏览器访问上面的地址即可上传"
+                             : state.lanServer.lastMessage)
+                            .font(.caption).foregroundStyle(Theme.sub)
+                            .multilineTextAlignment(.center)
                     }
                     .padding(16)
                     .background(Theme.card)
                     .clipShape(RoundedRectangle(cornerRadius: 14))
 
-                    // 当前分类
-                    HStack(spacing: 10) {
-                        Image(systemName: "folder").foregroundStyle(state.hasEnteredCategory ? Theme.accent : Theme.sub)
-                        Text("当前分类").font(.subheadline).foregroundStyle(Theme.sub)
-                        Spacer()
-                        Text(state.currentCategory?.name ?? "尚未进入分类")
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                        Text(state.hasEnteredCategory ? "已进入" : "未进入")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(state.hasEnteredCategory ? Theme.green : Theme.sub)
-                    }
-                    .padding(14)
-                    .background(Theme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-
-                    // 上传区（锁定 / 解锁）
-                    if state.hasEnteredCategory {
-                        unlockedUploadArea
-                    } else {
-                        lockedUploadArea
-                    }
-
-                    // 局域网地址
-                    HStack(spacing: 10) {
-                        Image(systemName: "network").foregroundStyle(Theme.sub)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("局域网地址").font(.caption).foregroundStyle(Theme.sub)
-                            Text(state.lanAddress).font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Theme.accent)
+                    // 实时上传进度
+                    if state.lanServer.isRunning && (state.lanServer.uploadProgress > 0) {
+                        VStack(spacing: 10) {
+                            HStack {
+                                Label("上传进度", systemImage: "arrow.up.circle")
+                                    .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                Spacer()
+                                Text("\(Int(state.lanServer.uploadProgress * 100))%")
+                                    .font(.subheadline.weight(.semibold)).monospacedDigit()
+                                    .foregroundStyle(Theme.green)
+                            }
+                            ProgressView(value: state.lanServer.uploadProgress)
+                                .tint(Theme.green)
+                            if !state.lanServer.uploadingName.isEmpty {
+                                Text(state.lanServer.uploadingName)
+                                    .font(.caption).foregroundStyle(Theme.sub)
+                                    .lineLimit(1)
+                            }
                         }
-                        Spacer()
-                        Button {
-                            UIPasteboard.general.string = state.lanAddress
-                            copied = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
-                        } label: {
-                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                                .foregroundStyle(Theme.sub)
+                        .padding(16)
+                        .background(Theme.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    }
+
+                    // 本地文件导入
+                    VStack(spacing: 12) {
+                        HStack {
+                            Image(systemName: "iphone").foregroundStyle(Theme.accent)
+                            Text("从本机导入").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                        }
+                        Button { showFilePicker = true } label: {
+                            VStack(spacing: 10) {
+                                Image(systemName: "icloud.and.arrow.up")
+                                    .font(.system(size: 36)).foregroundStyle(Theme.accent)
+                                Text("选择音乐文件").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                Text("支持 MP3 / M4A / WAV / FLAC，可多选")
+                                    .font(.caption).foregroundStyle(Theme.sub)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 22)
+                        }
+                        .buttonStyle(.plain)
+                        .background(Theme.card2.opacity(0.4))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14)
+                                .stroke(Theme.accent.opacity(0.5), style: StrokeStyle(lineWidth: 1.5, dash: [6]))
+                        )
+                        if state.hasEnteredCategory {
+                            Text("导入的音乐将归入「\(state.currentCategory?.name ?? "")」")
+                                .font(.caption).foregroundStyle(Theme.green)
+                        } else {
+                            Text("请先选择分类，导入的音乐才有归属")
+                                .font(.caption).foregroundStyle(Theme.sub)
                         }
                     }
-                    .padding(14)
+                    .padding(16)
                     .background(Theme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
                 }
                 .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
             }
         }
         .sheet(isPresented: $showFilePicker) {
             MusicFilePicker { urls in
-                let songs = urls.map { url in
-                    Song(title: url.deletingPathExtension().lastPathComponent,
-                         artist: "本地导入", duration: 0,
-                         quality: "本地文件", fileName: url.lastPathComponent)
-                }
                 if let cid = state.currentCategoryId {
-                    state.addSongs(songs, to: cid)
-                }
-            }
-        }
-    }
-
-    // 未进入分类：锁定
-    private var lockedUploadArea: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "lock.circle.fill")
-                .font(.system(size: 46)).foregroundStyle(Theme.sub.opacity(0.7))
-            Text("上传区已锁定").font(.headline).foregroundStyle(.white)
-            Text("请先新建分类并进入分类").font(.subheadline).foregroundStyle(Theme.sub)
-            Button { } label: {
-                Text("上传音乐").font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.sub)
-                    .padding(.horizontal, 20).padding(.vertical, 10)
-                    .background(Theme.card2).clipShape(Capsule())
-            }.disabled(true)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 40)
-        .background(Theme.card.opacity(0.5))
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(Theme.sub.opacity(0.2), style: StrokeStyle(lineWidth: 1, dash: [5]))
-        )
-    }
-
-    // 已进入分类：可用
-    private var unlockedUploadArea: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "folder.fill").foregroundStyle(Theme.accent)
-                Text("上传到当前分类").font(.subheadline).foregroundStyle(Theme.sub)
-                Spacer()
-                Text(state.currentCategory?.name ?? "")
-                    .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                Text("已进入").font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.green)
-            }
-
-            Button { showFilePicker = true } label: {
-                VStack(spacing: 10) {
-                    Image(systemName: "icloud.and.arrow.up")
-                        .font(.system(size: 40)).foregroundStyle(Theme.accent)
-                    Text("拖放音乐文件到此处").font(.headline).foregroundStyle(.white)
-                    Text("或点击选择文件 · 支持 MP3 / FLAC / WAV")
-                        .font(.caption).foregroundStyle(Theme.sub)
-                    Text("选择音乐文件").font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 18).padding(.vertical, 9)
-                        .background(Theme.gradient()).clipShape(Capsule())
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 26)
-            }
-            .buttonStyle(.plain)
-            .background(Theme.card2.opacity(0.4))
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(Theme.accent.opacity(0.6), style: StrokeStyle(lineWidth: 1.5, dash: [6]))
-            )
-
-            Text("上传后自动归入「\(state.currentCategory?.name ?? "")」")
-                .font(.caption).foregroundStyle(Theme.sub)
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.green)
-                Text("已进入「\(state.currentCategory?.name ?? "")」，上传已解锁")
-                    .font(.caption).foregroundStyle(Theme.green)
-            }
-        }
-        .padding(16)
-        .background(Theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-    }
-
-    private func stepRow(step: Int, title: String, status: String, done: Bool) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                if done {
-                    Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundStyle(.white)
+                    state.importFiles(urls, to: cid)
                 } else {
-                    Text("\(step)").font(.caption.weight(.bold)).foregroundStyle(Theme.sub)
+                    state.toastMessage = "请先选择分类"
                 }
             }
-            .frame(width: 24, height: 24)
-            .background(done ? Theme.green : Theme.card2)
-            .clipShape(Circle())
-            Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-            Spacer()
-            Text(status).font(.caption.weight(.semibold))
-                .foregroundStyle(done ? Theme.green : Theme.sub)
+        }
+        .sheet(isPresented: $state.showCategoryPickerForImport) {
+            ImportCategoryPicker()
+                .environmentObject(state)
         }
     }
 }
 
-// 音乐文件选择器（本地导入，模拟上传）
+// 导入时切换分类
+private struct ImportCategoryPicker: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Theme.bg.ignoresSafeArea()
+                List {
+                    ForEach(state.categories) { cat in
+                        HStack {
+                            Image(systemName: "folder.fill").foregroundStyle(Theme.accent)
+                            Text(cat.name).foregroundStyle(.white)
+                            Spacer()
+                            if state.currentCategoryId == cat.id {
+                                Image(systemName: "checkmark").foregroundStyle(Theme.green)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            state.enterCategory(cat.id)
+                            dismiss()
+                        }
+                    }
+                    if state.categories.isEmpty {
+                        Text("还没有分类，请先在「音乐分类」中新建")
+                            .foregroundStyle(Theme.sub)
+                    }
+                }
+                .scrollContentBackground(.hidden)
+                .navigationTitle("选择导入分类")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("完成") { dismiss() }.foregroundStyle(Theme.accent)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 音乐文件选择器
 struct MusicFilePicker: UIViewControllerRepresentable {
     let onPick: ([URL]) -> Void
     @Environment(\.dismiss) var dismiss

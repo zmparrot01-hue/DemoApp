@@ -16,6 +16,7 @@ enum Theme {
     static let text = Color.white
     static let sub = Color(hex: "8A90A6")
     static let green = Color(hex: "4AD9A4")
+    static let red = Color(hex: "FF5A6E")
 
     static func gradient() -> LinearGradient {
         LinearGradient(colors: [accent, accent2], startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -35,12 +36,36 @@ extension Color {
     }
 }
 
-// 专辑封面：蓝紫渐变 + 唱片盘 + 星点（模拟设计稿「夜航星图」）
+// 专辑封面：真实封面优先，否则默认唱片；播放时缓慢旋转
 struct AlbumArt: View {
     let title: String
+    var image: UIImage? = nil
     var size: CGFloat = 220
+    var rotating: Bool = false
 
     var body: some View {
+        ZStack {
+            if let img = image {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipped()
+            } else {
+                defaultArt
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.06))
+        .rotationEffect(.degrees(rotating ? 360 : 0))
+        .animation(
+            rotating ? Animation.linear(duration: 16).repeatForever(autoreverses: false) : nil,
+            value: rotating
+        )
+        .shadow(color: Color(hex: "6A4AC8").opacity(0.3), radius: 20, y: 8)
+    }
+
+    private var defaultArt: some View {
         ZStack {
             LinearGradient(
                 colors: [Color(hex: "3B4A9C"), Color(hex: "5B3A8C"), Color(hex: "1B1E3A")],
@@ -52,7 +77,6 @@ struct AlbumArt: View {
                     .frame(width: i % 3 == 0 ? 3 : 2)
                     .offset(x: starX(i), y: starY(i))
             }
-            // 唱片
             ZStack {
                 Circle().fill(Color.black.opacity(0.85))
                 Circle().stroke(Color.white.opacity(0.12), lineWidth: 1).scaleEffect(0.92)
@@ -67,9 +91,6 @@ struct AlbumArt: View {
             .frame(width: size * 0.62, height: size * 0.62)
             .shadow(color: .black.opacity(0.5), radius: 12, y: 6)
         }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.06))
-        .shadow(color: Color(hex: "6A4AC8").opacity(0.3), radius: 24, y: 10)
     }
 
     private func starX(_ i: Int) -> CGFloat {
@@ -82,7 +103,7 @@ struct AlbumArt: View {
     }
 }
 
-// 自动停止状态快捷条（正在播放 / 播放队列共用）
+// 自动停止状态快捷条（正在播放使用）
 struct AutoStopBanner: View {
     @EnvironmentObject var state: AppState
     let onTap: () -> Void
@@ -98,9 +119,14 @@ struct AutoStopBanner: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                     if state.autoStop.enabled {
-                        Text("\(state.autoStop.hours) 小时后 · \(state.stopTimeText) 停止播放")
-                            .font(.caption)
-                            .foregroundStyle(Theme.sub)
+                        HStack(spacing: 6) {
+                            Text("\(state.stopTimeText) 停止播放")
+                            Text("·")
+                            Text("剩余 \(Song.countdownText(state.remainingSeconds))")
+                                .monospacedDigit()
+                        }
+                        .font(.caption)
+                        .foregroundStyle(Theme.sub)
                     } else {
                         Text("点此设置到点自动暂停")
                             .font(.caption)

@@ -2,12 +2,14 @@
 //  AppState.swift
 //  MusicPlayer
 //
-//  全局状态：分类、播放、自动停止
+//  全局状态：分类、真实播放引擎、自动停止、局域网上传
 //
 
 import Foundation
 import Combine
 import AVFoundation
+import CoreMedia
+import UIKit
 
 class AppState: ObservableObject {
     // 分类
@@ -18,69 +20,212 @@ class AppState: ObservableObject {
     @Published var currentSong: Song?
     @Published var isPlaying: Bool = false
     @Published var progress: Double = 0          // 0...1
-    @Published var playedSeconds: Int = 0
+    @Published var playedSeconds: Double = 0
+    @Published var durationSeconds: Double = 0
     @Published var volume: Double = 0.7
     @Published var isShuffle: Bool = false
+    @Published var repeatMode: RepeatMode = .off
 
     // 自动停止
     @Published var autoStop: AutoStopState = .disabled
     @Published var customHours: Int = 3
     @Published var showAutoStop = false
+    @Published var remainingSeconds: Int = 0
+
+    // 局域网上传
+    @Published var showCategoryPickerForImport = false
+    @Published var toastMessage: String = ""
+
+    let lanServer = LANServer()
 
     // 音频引擎
     private var player: AVAudioPlayer?
     private var progressTimer: AnyCancellable?
     private var stopTimer: AnyCancellable?
+    private var artworkCache: [String: UIImage] = [:]
 
-    // 局域网地址（不带端口）
-    let lanAddress = "http://192.168.1.24"
-
-    private let saveKey = "music_player_state_v1"
+    private let saveKey = "music_player_state_v2"
+    private let importedDir: URL = {
+        let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("imported", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
+    private let artworkDir: URL = {
+        let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("artwork", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
 
     init() {
         loadOrSeed()
         setupProgressTimer()
         setupStopTimer()
+        setupLANServer()
     }
 
     // MARK: - 分类
     var currentCategory: Category? {
         categories.first { $0.id == currentCategoryId }
     }
-
     var hasEnteredCategory: Bool { currentCategory != nil }
-
     var currentSongs: [Song] { currentCategory?.songs ?? [] }
+    var allSongs: [Song] { categories.flatMap { $0.songs } }
 
     func enterCategory(_ id: UUID) {
         currentCategoryId = id
-        if currentSong == nil, let first = currentCategory?.songs.first {
-            currentSong = first
-        }
+        save()
+    }
+
+    func exitCategory() {
+        currentCategoryId = nil
         save()
     }
 
     func addCategory(name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let cat = Category(name: trimmed)
-        categories.append(cat)
+        categories.append(Category(name: trimmed))
         save()
     }
 
-    func deleteCategory(_ id: UUID) {
+    /// 删除分类：仅当分类下没有音乐时允许
+    func deleteCategory(_ id: UUID) -> Bool {
+        guard let cat = categories.first(where: { $0.id == id }) else { return false }
+        if !cat.songs.isEmpty {
+            toastMessage = "「\(cat.name)」下还有 \(cat.songs.count) 首音乐，请先删除音乐"
+            return false
+        }
         categories.removeAll { $0.id == id }
         if currentCategoryId == id { currentCategoryId = nil }
+        save()
+        return true
+    }
+
+    /// 从分类中删除选中的歌曲（同时删除本地文件与封面）
+    func deleteSongs(_ ids: Set<UUID>, in categoryId: UUID) {
+        guard let idx = categories.firstIndex(where: { $0.id == categoryId }) else { return }
+        let toRemove = categories[idx].songs.filter { ids.contains($0.id) }
+        for song in toRemove {
+            removeFiles(for: song)
+            if currentSong?.id == song.id { stopPlayback() }
+        }
+        categories[idx].songs.removeAll { ids.contains($0.id) }
         save()
     }
 
     func addSongs(_ songs: [Song], to categoryId: UUID) {
         guard let idx = categories.firstIndex(where: { $0.id == categoryId }) else { return }
         categories[idx].songs.append(contentsOf: songs)
-        if currentSong == nil, let first = categories[idx].songs.first {
-            currentSong = first
-        }
         save()
+    }
+
+    // MARK: - 导入文件（本地选择 / 局域网上传）
+    func importFiles(_ urls: [URL], to categoryId: UUID) {
+        guard !urls.isEmpty else { return }
+        var newSongs: [Song] = []
+        for url in urls {
+            if let song = importOne(url: url) { newSongs.append(song) }
+        }
+        if !newSongs.isEmpty {
+            addSongs(newSongs, to: categoryId)
+            toastMessage = "已导入 \(newSongs.count) 首音乐"
+        }
+    }
+
+    /// 局域网上传回调：把已写到 Documents 根目录的文件纳入当前分类
+    func handleLANUpload(fileURL: URL) {
+        guard let cid = currentCategoryId else {
+            toastMessage = "请先进入一个分类"
+            return
+        }
+        if let song = importOne(url: fileURL) {
+            addSongs([song], to: cid)
+        }
+    }
+
+    private func importOne(url: URL) -> Song? {
+        let ext = url.pathExtension.lowercased()
+        guard ["mp3", "m4a", "aac", "wav", "flac", "mp4"].contains(ext) else { return nil }
+
+        let uniqueName = "\(UUID().uuidString).\(ext)"
+        let dest = importedDir.appendingPathComponent(uniqueName)
+        do {
+            if url.path.hasPrefix(importedDir.path) {
+                // 已在导入目录
+            } else {
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    try FileManager.default.removeItem(at: dest)
+                }
+                try FileManager.default.copyItem(at: url, to: dest)
+            }
+        } catch {
+            return nil
+        }
+
+        // 读取真实元数据（时长 / 标题 / 歌手 / 封面）
+        var title = url.deletingPathExtension().lastPathComponent
+        var artist = "未知艺术家"
+        var duration: Double = 0
+        var artworkFile: String? = nil
+        let asset = AVAsset(url: dest)
+        duration = CMTimeGetSeconds(asset.duration)
+        if duration.isNaN || duration < 0 { duration = 0 }
+
+        for item in asset.metadata {
+            if item.commonKey == .commonKeyTitle, let v = item.value as? String, !v.isEmpty {
+                title = v
+            } else if item.commonKey == .commonKeyArtist, let v = item.value as? String, !v.isEmpty {
+                artist = v
+            } else if item.commonKey == .commonKeyArtwork {
+                var img: UIImage?
+                if let data = item.value as? Data { img = UIImage(data: data) }
+                else if let data = item.value as? NSData { img = UIImage(data: data as Data) }
+                if let img = img {
+                    let artName = "\(UUID().uuidString).jpg"
+                    if let jpg = img.jpegData(compressionQuality: 0.8) {
+                        try? jpg.write(to: artworkDir.appendingPathComponent(artName))
+                        artworkFile = artName
+                        artworkCache[artName] = img
+                    }
+                }
+            }
+        }
+
+        let quality = qualityText(for: ext)
+        return Song(title: title, artist: artist, album: "本地音乐",
+                    duration: duration, quality: quality,
+                    fileName: uniqueName, artworkFile: artworkFile)
+    }
+
+    private func qualityText(for ext: String) -> String {
+        switch ext {
+        case "flac": return "FLAC · 无损"
+        case "wav": return "WAV · 无损"
+        case "m4a", "aac": return "AAC · 320kbps"
+        default: return "MP3 · 320kbps"
+        }
+    }
+
+    private func removeFiles(for song: Song) {
+        if let f = song.fileName { try? FileManager.default.removeItem(at: importedDir.appendingPathComponent(f)) }
+        if let a = song.artworkFile {
+            try? FileManager.default.removeItem(at: artworkDir.appendingPathComponent(a))
+            artworkCache[a] = nil
+        }
+    }
+
+    // MARK: - 封面
+    func artwork(for song: Song) -> UIImage? {
+        guard let f = song.artworkFile else { return nil }
+        if let cached = artworkCache[f] { return cached }
+        if let data = try? Data(contentsOf: artworkDir.appendingPathComponent(f)),
+           let img = UIImage(data: data) {
+            artworkCache[f] = img
+            return img
+        }
+        return nil
     }
 
     // MARK: - 播放
@@ -88,12 +233,29 @@ class AppState: ObservableObject {
         currentSong = song
         playedSeconds = 0
         progress = 0
+        durationSeconds = song.duration
         isPlaying = true
-        // 真实音频文件存在时尝试播放
-        if let name = song.fileName, let url = documentsURL()?.appendingPathComponent(name) {
-            try? player = AVAudioPlayer(contentsOf: url)
-            player?.volume = Float(volume)
-            player?.play()
+
+        if let name = song.fileName {
+            let url = importedDir.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: url.path) {
+                do {
+                    let p = try AVAudioPlayer(contentsOf: url)
+                    p.volume = Float(volume)
+                    p.prepareToPlay()
+                    p.play()
+                    player = p
+                    durationSeconds = p.duration > 0 ? p.duration : song.duration
+                } catch {
+                    player = nil
+                    toastMessage = "无法播放该文件：\(error.localizedDescription)"
+                }
+            } else {
+                player = nil
+                toastMessage = "文件不存在，可能已被删除"
+            }
+        } else {
+            player = nil
         }
     }
 
@@ -107,27 +269,72 @@ class AppState: ObservableObject {
         }
     }
 
-    func playNext() {
-        let songs = currentSongs
-        guard !songs.isEmpty, let cur = currentSong else { return }
+    func stopPlayback() {
+        player?.stop()
+        player = nil
+        isPlaying = false
+        playedSeconds = 0
+        progress = 0
+        currentSong = nil
+    }
+
+    func playNext(auto: Bool = false) {
+        let songs = allSongs
+        guard !songs.isEmpty else { return }
+        guard let cur = currentSong else { play(songs[0]); return }
+
+        if repeatMode == .one && auto {
+            play(cur)
+            return
+        }
+
         let idx = songs.firstIndex { $0.id == cur.id } ?? 0
-        let next = isShuffle ? songs.randomElement() ?? cur : songs[(idx + 1) % songs.count]
-        play(next)
+        if isShuffle {
+            var pool = songs.filter { $0.id != cur.id }
+            let next = pool.isEmpty ? cur : pool.randomElement()!
+            play(next)
+            return
+        }
+
+        if idx + 1 < songs.count {
+            play(songs[idx + 1])
+        } else if repeatMode == .all {
+            play(songs[0])
+        } else if auto {
+            // 播放到底，停止
+            player?.stop()
+            isPlaying = false
+            playedSeconds = 0
+            progress = 0
+        } else {
+            play(songs[0])
+        }
     }
 
     func playPrevious() {
-        let songs = currentSongs
+        let songs = allSongs
         guard !songs.isEmpty, let cur = currentSong else { return }
         let idx = songs.firstIndex { $0.id == cur.id } ?? 0
-        let prev = songs[(idx - 1 + songs.count) % songs.count]
-        play(prev)
+        play(songs[(idx - 1 + songs.count) % songs.count])
+    }
+
+    func toggleShuffle() { isShuffle.toggle() }
+
+    func cycleRepeat() {
+        switch repeatMode {
+        case .off: repeatMode = .all
+        case .all: repeatMode = .one
+        case .one: repeatMode = .off
+        }
     }
 
     func seek(to value: Double) {
         progress = value
-        guard let song = currentSong else { return }
-        playedSeconds = Int(value * Double(song.duration))
-        player?.currentTime = Double(playedSeconds)
+        let dur = durationSeconds > 0 ? durationSeconds : (currentSong?.duration ?? 0)
+        playedSeconds = value * dur
+        if let p = player, dur > 0 {
+            p.currentTime = value * dur
+        }
     }
 
     func setVolume(_ value: Double) {
@@ -136,23 +343,27 @@ class AppState: ObservableObject {
     }
 
     private func setupProgressTimer() {
-        progressTimer = Timer.publish(every: 1, on: .main, in: .common)
+        progressTimer = Timer.publish(every: 0.5, on: .main, in: .common)
             .autoconnect()
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                guard let self = self, self.isPlaying, let song = self.currentSong else { return }
-                if self.player == nil {
-                    self.playedSeconds += 1
-                    if self.playedSeconds >= song.duration {
-                        self.playedSeconds = 0
-                        self.playNext()
+                guard let self = self, self.isPlaying else { return }
+                if let p = self.player {
+                    self.playedSeconds = p.currentTime
+                    self.durationSeconds = p.duration
+                    self.progress = p.duration > 0 ? p.currentTime / p.duration : 0
+                    if !p.isPlaying && p.currentTime > 0 {
+                        // 自然播放结束
+                        self.playNext(auto: true)
                     }
-                } else if let p = self.player, !p.isPlaying {
-                    // 真实音频播放结束
-                    self.playNext()
-                }
-                if song.duration > 0 {
-                    self.progress = Double(self.playedSeconds) / Double(song.duration)
+                } else {
+                    // 无真实音频：按计时推进
+                    self.playedSeconds += 0.5
+                    if self.durationSeconds > 0 {
+                        self.progress = self.playedSeconds / self.durationSeconds
+                    }
+                    if self.playedSeconds >= self.durationSeconds && self.durationSeconds > 0 {
+                        self.playNext(auto: true)
+                    }
                 }
             }
     }
@@ -162,24 +373,29 @@ class AppState: ObservableObject {
         let date = Date().addingTimeInterval(Double(hours) * 3600)
         autoStop = AutoStopState(enabled: true, hours: hours, stopDate: date)
         customHours = hours
+        remainingSeconds = hours * 3600
         save()
     }
 
     func cancelAutoStop() {
         autoStop = .disabled
+        remainingSeconds = 0
         save()
     }
 
     private func setupStopTimer() {
         stopTimer = Timer.publish(every: 1, on: .main, in: .common)
             .autoconnect()
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self = self, self.autoStop.enabled, let date = self.autoStop.stopDate else { return }
-                if Date() >= date {
-                    self.isPlaying = false
+                let remain = Int(date.timeIntervalSinceNow)
+                self.remainingSeconds = max(0, remain)
+                if remain <= 0 {
                     self.player?.pause()
+                    self.isPlaying = false
                     self.autoStop = .disabled
+                    self.remainingSeconds = 0
+                    self.toastMessage = "已到设定时间，播放已暂停"
                     self.save()
                 }
             }
@@ -198,17 +414,25 @@ class AppState: ObservableObject {
         return fmt.string(from: Date().addingTimeInterval(Double(h) * 3600))
     }
 
-    // MARK: - 持久化
-    private func documentsURL() -> URL? {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+    // MARK: - 局域网服务
+    private func setupLANServer() {
+        lanServer.onFileUploaded = { [weak self] url in
+            DispatchQueue.main.async {
+                self?.handleLANUpload(fileURL: url)
+            }
+        }
     }
 
-    func save() {
+    // MARK: - 持久化
+    private func save() {
         let data = try? JSONEncoder().encode(StateSnapshot(
             categories: categories,
             currentCategoryId: currentCategoryId,
             autoStop: autoStop,
-            customHours: customHours
+            customHours: customHours,
+            volume: volume,
+            isShuffle: isShuffle,
+            repeatMode: repeatMode
         ))
         UserDefaults.standard.set(data, forKey: saveKey)
     }
@@ -220,67 +444,16 @@ class AppState: ObservableObject {
             currentCategoryId = snap.currentCategoryId
             autoStop = snap.autoStop
             customHours = snap.customHours
+            volume = snap.volume
+            isShuffle = snap.isShuffle
+            repeatMode = snap.repeatMode
         }
-        if categories.isEmpty {
-            categories = Self.seedCategories()
-            currentCategoryId = categories.first?.id
-            // 设计稿默认展示「已设定 3 小时后停止」
-            autoStop = AutoStopState(enabled: true, hours: 3,
-                                     stopDate: Date().addingTimeInterval(3 * 3600))
-            save()
-        }
-        if let cur = currentSong == nil ? currentCategory?.songs.first : currentSong {
-            currentSong = cur
-        }
-        if autoStop.enabled && autoStop.stopDate == nil {
+        // 不再初始化任何虚假分类 / 歌曲
+        if autoStop.enabled, let date = autoStop.stopDate {
+            remainingSeconds = max(0, Int(date.timeIntervalSinceNow))
+        } else {
             autoStop = .disabled
         }
-    }
-
-    static func seedCategories() -> [Category] {
-        // 数量与设计稿一致：12 / 8 / 5 / 3
-        let deepFocus = [
-            Song(title: "夜航星图", artist: "林屿", album: "Blue Hour", duration: 296),
-            Song(title: "蓝色潮汐", artist: "远岸电台", duration: 222),
-            Song(title: "无人接听", artist: "夏末信号", duration: 258),
-            Song(title: "After Hours", artist: "Nola", duration: 236),
-            Song(title: "灯火与海", artist: "林屿", duration: 302),
-            Song(title: "静默频率", artist: "远岸电台", duration: 214),
-            Song(title: "午夜漫游", artist: "夏末信号", duration: 268),
-            Song(title: "潮湿的街", artist: "林屿", duration: 245),
-            Song(title: "Polished", artist: "Nola", duration: 231),
-            Song(title: "星光背面", artist: "远岸电台", duration: 256),
-            Song(title: "慢速呼吸", artist: "夏末信号", duration: 209),
-            Song(title: "末班地铁", artist: "林屿", duration: 287),
-        ]
-        let commute = [
-            Song(title: "晨间列车", artist: "远岸电台", duration: 245),
-            Song(title: "城市脉搏", artist: "Nola", duration: 198),
-            Song(title: "站台北侧", artist: "林屿", duration: 224),
-            Song(title: "Morning Bus", artist: "夏末信号", duration: 212),
-            Song(title: "穿过人群", artist: "远岸电台", duration: 236),
-            Song(title: "第一缕光", artist: "Nola", duration: 205),
-            Song(title: "路口", artist: "林屿", duration: 198),
-            Song(title: "八点整", artist: "夏末信号", duration: 221),
-        ]
-        let weekend = [
-            Song(title: "Slow Morning", artist: "Nola", duration: 264),
-            Song(title: "阳光碎片", artist: "夏末信号", duration: 228),
-            Song(title: "咖啡与书", artist: "林屿", duration: 241),
-            Song(title: "周日午后", artist: "远岸电台", duration: 255),
-            Song(title: "晾衣绳", artist: "Nola", duration: 219),
-        ]
-        let unsorted = [
-            Song(title: "未命名片段", artist: "未知", duration: 180),
-            Song(title: "Demo 02", artist: "未知", duration: 156),
-            Song(title: "草稿", artist: "未知", duration: 203),
-        ]
-        return [
-            Category(name: "深夜专注", songs: deepFocus),
-            Category(name: "通勤路上", songs: commute),
-            Category(name: "周末清晨", songs: weekend),
-            Category(name: "待整理", songs: unsorted),
-        ]
     }
 }
 
@@ -289,4 +462,7 @@ private struct StateSnapshot: Codable {
     var currentCategoryId: UUID?
     var autoStop: AutoStopState
     var customHours: Int
+    var volume: Double
+    var isShuffle: Bool
+    var repeatMode: RepeatMode
 }

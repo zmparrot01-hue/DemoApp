@@ -6,18 +6,21 @@
 //
 
 import Foundation
+import UIKit
 
 struct Song: Identifiable, Codable, Equatable, Hashable {
     let id: UUID
     var title: String
     var artist: String
     var album: String
-    var duration: Int          // 秒
-    var quality: String        // 音质描述
-    var fileName: String?      // 本地文件名（可选）
+    var duration: Double          // 秒（真实时长）
+    var quality: String           // 音质描述
+    var fileName: String?         // Documents 中的文件名（真实导入）
+    var artworkFile: String?      // Documents 中缓存的封面文件名
 
-    init(id: UUID = UUID(), title: String, artist: String, album: String = "",
-         duration: Int, quality: String = "FLAC · 24bit / 96kHz", fileName: String? = nil) {
+    init(id: UUID = UUID(), title: String, artist: String = "未知艺术家", album: String = "",
+         duration: Double = 0, quality: String = "本地文件", fileName: String? = nil,
+         artworkFile: String? = nil) {
         self.id = id
         self.title = title
         self.artist = artist
@@ -25,15 +28,24 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
         self.duration = duration
         self.quality = quality
         self.fileName = fileName
+        self.artworkFile = artworkFile
     }
 
     var durationText: String {
         Self.formatTime(duration)
     }
 
-    static func formatTime(_ seconds: Int) -> String {
-        let s = max(0, seconds)
+    static func formatTime(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds))
         return String(format: "%02d:%02d", s / 60, s % 60)
+    }
+
+    static func countdownText(_ seconds: Int) -> String {
+        let s = max(0, seconds)
+        let h = s / 3600
+        let m = (s % 3600) / 60
+        let sec = s % 60
+        return String(format: "%02d:%02d:%02d", h, m, sec)
     }
 }
 
@@ -58,9 +70,9 @@ struct AutoStopState: Codable, Equatable {
     static let disabled = AutoStopState(enabled: false, hours: 0, stopDate: nil)
 }
 
-// 三步进度
-enum UploadStep: Int, Codable {
-    case newCategory = 1
-    case enterCategory = 2
-    case uploadMusic = 3
+// 循环模式
+enum RepeatMode: Int, Codable {
+    case off = 0
+    case all = 1
+    case one = 2
 }

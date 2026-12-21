@@ -2,7 +2,7 @@
 //  AutoStopView.swift
 //  MusicPlayer
 //
-//  自动停止（从正在播放/播放队列进入的独立页面）
+//  自动停止（从正在播放进入的独立页面）
 //
 
 import SwiftUI
@@ -50,10 +50,20 @@ struct AutoStopView: View {
                             Text("小时后停止播放")
                                 .font(.title3).foregroundStyle(.white)
                         }
-                        Text(state.autoStop.enabled
-                             ? "将于 \(state.stopTimeText) 自动暂停播放"
-                             : "尚未设定自动停止")
+                        if state.autoStop.enabled {
+                            // 停止时间 + 动态倒计时
+                            HStack(spacing: 8) {
+                                Text("将于 \(state.stopTimeText) 停止")
+                                Text("·")
+                                Text("剩余 \(Song.countdownText(state.remainingSeconds))")
+                                    .monospacedDigit()
+                                    .foregroundStyle(Theme.green)
+                            }
                             .font(.subheadline).foregroundStyle(Theme.sub)
+                        } else {
+                            Text("尚未设定自动停止")
+                                .font(.subheadline).foregroundStyle(Theme.sub)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(20)
@@ -117,8 +127,12 @@ struct AutoStopView: View {
                     if state.autoStop.enabled {
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.green)
-                            Text("当前已设定：\(state.stopTimeText) 停止播放")
-                                .font(.subheadline).foregroundStyle(Theme.green)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("当前已设定：\(state.stopTimeText) 停止播放")
+                                    .font(.subheadline).foregroundStyle(Theme.green)
+                                Text("剩余 \(Song.countdownText(state.remainingSeconds))")
+                                    .font(.caption).monospacedDigit().foregroundStyle(Theme.green.opacity(0.8))
+                            }
                             Spacer()
                             Button("取消") { state.cancelAutoStop() }
                                 .font(.caption).foregroundStyle(Theme.sub)
@@ -132,7 +146,7 @@ struct AutoStopView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("计时如何生效", systemImage: "info.circle")
                             .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.sub)
-                        Text("从点击「应用」起开始计时；到点后只暂停播放，应用不会关闭。重新播放前可以再次设置。")
+                        Text("从点击「应用」起开始计时；到点后只暂停播放，应用不会关闭。")
                             .font(.caption).foregroundStyle(Theme.sub.opacity(0.85))
                             .fixedSize(horizontal: false, vertical: true)
                     }
