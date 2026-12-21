@@ -27,7 +27,7 @@ struct QueueView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(state.isShuffle ? .white : Theme.accent)
                             .padding(.horizontal, 12).padding(.vertical, 8)
-                            .background(state.isShuffle ? Theme.gradient() : Theme.card2)
+                            .background(state.isShuffle ? AnyShapeStyle(Theme.gradient()) : AnyShapeStyle(Theme.card2))
                             .clipShape(Capsule())
                     }
                 }
