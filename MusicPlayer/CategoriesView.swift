@@ -653,7 +653,7 @@ struct CategorySongsView: View {
                             VStack(spacing: 10) {
                                 Image(systemName: "music.note.list")
                                     .font(.system(size: 40)).foregroundStyle(Theme.sub.opacity(0.6))
-                                Text(isRemote ? "目录中没有音视频文件" : "该分类还没有媒体文件")
+                                Text(isRemote ? "目录中没有文件" : "该分类还没有媒体文件")
                                     .font(.subheadline).foregroundStyle(Theme.sub)
                                 if isRemote, let msg = state.webdavMessages[categoryId], !msg.isEmpty {
                                     Text(msg).font(.caption).foregroundStyle(Theme.sub)

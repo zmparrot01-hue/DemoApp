@@ -20,6 +20,10 @@
 @implementation FSVideoPlayerAdapter
 
 - (instancetype)initWithContent:(NSString *)content containerView:(UIView *)containerView {
+    return [self initWithContent:content containerView:containerView headers:nil];
+}
+
+- (instancetype)initWithContent:(NSString *)content containerView:(UIView *)containerView headers:(NSString *)headers {
     self = [super init];
     if (self) {
         _container = containerView;
@@ -30,7 +34,28 @@
         [options setPlayerOptionIntValue:1 forKey:@"framedrop"];
         [options setPlayerOptionIntValue:1 forKey:@"enable-accurate-seek"];
         [options setPlayerOptionIntValue:6 forKey:@"video-pictq-size"];
+        // 网络流：开启持久连接与 TCP 无延迟，减少首帧等待与卡顿
+        [options setPlayerOptionIntValue:1 forKey:@"http-persistent"];
+        [options setPlayerOptionIntValue:1 forKey:@"tcp-nodelay"];
         options.currentPlaybackTimeNotificationInterval = 0.5;
+
+        // WebDAV 等需要鉴权的网络流：通过 option 下发 HTTP headers。
+        // 逐个尝试 IJK 兼容的方法名，跨 FSPlayer 版本都能生效；用字符串 selector 避免编译期依赖。
+        if (headers.length > 0) {
+            NSArray *selNames = @[@"setFormatOptionValue:forKey:",
+                                  @"setPlayerOptionValue:forKey:",
+                                  @"setOptionValue:forKey:"];
+            for (NSString *name in selNames) {
+                SEL sel = NSSelectorFromString(name);
+                if ([options respondsToSelector:sel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                    [options performSelector:sel withObject:headers withObject:@"headers"];
+#pragma clang diagnostic pop
+                    break;
+                }
+            }
+        }
 
         FSPlayer *p = [[FSPlayer alloc] initWithContent:content options:options];
         self.player = p;

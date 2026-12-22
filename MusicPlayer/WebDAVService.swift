@@ -11,6 +11,7 @@ struct WebDAVItem: Identifiable, Hashable {
     let id = UUID()
     let name: String          // 文件名（URL 解码后）
     let href: String          // 原始 href（相对或绝对）
+    var absoluteURL: String = ""  // 解析后的完整绝对 URL：进入目录/下载/播放统一使用，杜绝二次拼接导致路径错乱
     let size: Int64
     let isDirectory: Bool
 }
@@ -178,7 +179,9 @@ class WebDAVService {
                 completion(.failure(davError(http.statusCode, msg)))
                 return
             }
-            let items = parseMultistatus(data: data)
+            // 用「本次请求目录的真实 URL」作为 base 解析每一项 href 的完整绝对 URL，
+            // 之后进入目录/下载/播放都直接用这个绝对 URL，全程不再二次拼接路径
+            let items = parseMultistatus(data: data, baseURL: dirURL)
             // 服务器返回了 multistatus 却解析不到任何条目，说明目录解析失败，
             // 明确提示用户，避免误以为「连接成功但目录为空」
             let xml = String(data: data, encoding: .utf8) ?? ""
@@ -264,12 +267,21 @@ class WebDAVService {
             comps.path = encoded
             return comps.url
         }
-        // 3) 相对当前目录
-        return URL(string: encoded, relativeTo: base)?.absoluteURL
+        // 3) 相对当前目录：base 必须是以 / 结尾的目录 URL。
+        //    若 base 是 http://host/dav/一级目录（无斜杠），URL(string:relativeTo:)
+        //    会把「一级目录」当成文件名替换掉，导致多级目录路径错乱 —— 这是本 bug 的根因。
+        var dirBase = base
+        if !dirBase.path.hasSuffix("/"), var comps = URLComponents(url: dirBase, resolvingAgainstBaseURL: false) {
+            comps.path += "/"
+            dirBase = comps.url ?? dirBase
+        }
+        return URL(string: encoded, relativeTo: dirBase)?.absoluteURL
     }
 
     // 解析出可播放的完整 URL（供 Song.remoteURL 使用）
     static func resolveURL(for item: WebDAVItem, config: WebDAVConfig) -> URL? {
+        // 优先用解析阶段固化的绝对 URL（与目录导航完全一致，杜绝路径错乱）
+        if !item.absoluteURL.isEmpty, let abs = URL(string: item.absoluteURL) { return abs }
         guard let base = makeURL(config) else { return nil }
         return absoluteURL(from: item.href, base: base)
     }
@@ -278,8 +290,17 @@ class WebDAVService {
         resolveURL(for: item, config: config)?.absoluteString ?? item.href
     }
 
-    /// 给 FSPlayer 直接流式播放用的 URL：把 Basic Auth 凭证嵌入 URL（FFmpeg 原生支持 user:pass@host）。
-    /// 这样网络视频无需先整文件下载到本地即可边下边播。
+    /// Basic 认证头（供 FSPlayer 通过 FSOptions 的 headers 选项下发）。
+    /// 很多 WebDAV 服务器（群晖/IIS/nginx-dav）只认 Authorization 头，不认 URL 里的 user:pass@host，
+    /// 只塞 URL 会导致鉴权失败、FSPlayer 反复重试表现为「一直加载中」。
+    static func authorizationHeader(_ config: WebDAVConfig) -> String? {
+        guard !config.username.isEmpty else { return nil }
+        let cred = "\(config.username):\(config.password)"
+        guard let data = cred.data(using: .utf8) else { return nil }
+        return "Basic \(data.base64EncodedString())"
+    }
+
+    /// 兼容旧调用：返回带 userinfo 的 URL（作为无 headers 能力时的兜底）
     static func streamingURLString(remote: String, config: WebDAVConfig) -> String {
         guard let url = URL(string: remote),
               var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return remote }
@@ -310,8 +331,9 @@ class WebDAVService {
     }
 
     // MARK: - XML 解析（DAV:multistatus）
-    private static func parseMultistatus(data: Data) -> [WebDAVItem] {
+    private static func parseMultistatus(data: Data, baseURL: URL) -> [WebDAVItem] {
         let parser = MultistatusParser()
+        parser.baseURL = baseURL
         let xmlParser = XMLParser(data: data)
         xmlParser.delegate = parser
         xmlParser.parse()
@@ -322,6 +344,8 @@ class WebDAVService {
 // MARK: - XMLParserDelegate
 private class MultistatusParser: NSObject, XMLParserDelegate {
     var items: [WebDAVItem] = []
+    /// 本次 PROPFIND 请求的目录 URL，作为相对 href 的解析基准
+    var baseURL: URL?
 
     private var currentHref: String = ""
     private var currentSize: String = ""
@@ -378,7 +402,9 @@ private class MultistatusParser: NSObject, XMLParserDelegate {
                 if decoded.hasSuffix("/") { decoded = String(decoded.dropLast()) }
                 let name = (decoded as NSString).lastPathComponent
                 let size = Int64(currentSize.trimmingCharacters(in: .whitespaces)) ?? 0
-                items.append(WebDAVItem(name: name, href: href, size: size, isDirectory: isCollection))
+                // 在解析阶段就把 href 固化成完整绝对 URL，之后导航/播放全程复用，不再二次拼路径
+                let abs = baseURL.flatMap { WebDAVService.absoluteURL(from: href, base: $0) }?.absoluteString ?? href
+                items.append(WebDAVItem(name: name, href: href, absoluteURL: abs, size: size, isDirectory: isCollection))
             }
         default:
             break

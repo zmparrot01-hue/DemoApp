@@ -36,27 +36,37 @@ class VideoPlayerEngine: ObservableObject {
     // 方向
     @Published var orientation: VideoOrientation = .auto
 
+    // 缓冲 / 加载速率（供网络流加载提示显示）
+    @Published var bufferedSeconds: Double = 0
+    @Published var loadSpeedText: String = ""
+
     private var adapter: FSVideoPlayerAdapter?
     private weak var containerView: UIView?
     private let content: String
     let mediaTitle: String
     private let remoteURL: String?
+    private let headers: String?
+    /// 音频模式：不自动匹配字幕、不参与横竖屏，进度仍照常同步
+    let isAudio: Bool
     private var subtitleFiles: [URL] = []
+    private var bufferTimer: Timer?
 
     /// 播放结束回调（用于自动下一首）
     var onFinished: (() -> Void)?
 
-    init(content: String, title: String, remoteURL: String? = nil) {
+    init(content: String, title: String, remoteURL: String? = nil, headers: String? = nil, isAudio: Bool = false) {
         self.content = content
         self.mediaTitle = title
         self.remoteURL = remoteURL
+        self.headers = headers
+        self.isAudio = isAudio
     }
 
     /// 在渲染视图容器出现后调用，创建并启动播放器
     func attach(to view: UIView) {
         guard adapter == nil else { return }
         self.containerView = view
-        let a = FSVideoPlayerAdapter(content: content, containerView: view)
+        let a = FSVideoPlayerAdapter(content: content, containerView: view, headers: headers)
         self.adapter = a
 
         a.onPrepared = { [weak self] in
@@ -64,7 +74,7 @@ class VideoPlayerEngine: ObservableObject {
             self.isPrepared = true
             self.duration = a.duration
             self.refreshStreams()
-            self.autoMatchSubtitle()
+            if !self.isAudio { self.autoMatchSubtitle() }
         }
         a.onFinish = { [weak self] in
             guard let self = self else { return }
@@ -92,15 +102,39 @@ class VideoPlayerEngine: ObservableObject {
             self.isPlaying = false
         }
 
+        // 音量完全交给系统音量（音量键 / MPVolumeView）控制，引擎内部保持满值避免二次衰减
+        a.playbackVolume = 1.0
+        startBufferSampling()
         a.prepareAndPlay()
     }
 
+    /// 采样 playableDuration 的增长，估算网络加载速率（秒/秒：1.0x 表示边下边播跟得上）
+    private func startBufferSampling() {
+        bufferTimer?.invalidate()
+        var lastBuffered: Double = 0
+        bufferTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self = self, let a = self.adapter else { return }
+            let p = a.playableDuration
+            let delta = p - lastBuffered
+            lastBuffered = p
+            self.bufferedSeconds = p
+            if delta > 0.05 {
+                self.loadSpeedText = String(format: "%.1fx", delta)
+            } else if self.isPrepared {
+                self.loadSpeedText = ""
+            }
+        }
+    }
+
     func detach() {
+        bufferTimer?.invalidate()
+        bufferTimer = nil
         adapter?.shutdown()
         adapter = nil
     }
 
     deinit {
+        bufferTimer?.invalidate()
         adapter?.shutdown()
     }
 

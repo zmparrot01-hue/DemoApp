@@ -33,8 +33,14 @@ struct VideoPlayerView: View {
             if !engine.isPrepared && engine.errorMessage.isEmpty {
                 VStack(spacing: 12) {
                     ProgressView().tint(.white)
-                    Text("正在加载视频…").font(.caption).foregroundStyle(.white.opacity(0.85))
+                    Text("正在加载网络视频…").font(.caption).foregroundStyle(.white.opacity(0.85))
+                    if engine.bufferedSeconds > 0 {
+                        Text("已缓冲 \(Int(engine.bufferedSeconds)) 秒\(engine.loadSpeedText.isEmpty ? "" : " · 速率 \(engine.loadSpeedText)")")
+                            .font(.caption2).foregroundStyle(.white.opacity(0.65))
+                    }
                 }
+                .padding(.horizontal, 24).padding(.vertical, 18)
+                .background(Color.black.opacity(0.55)).clipShape(RoundedRectangle(cornerRadius: 14))
             }
 
             // 顶部栏

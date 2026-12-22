@@ -60,14 +60,16 @@ class AppState: ObservableObject {
     /// remoteURL -> 本地缓存文件路径（WebDAV 与 SMB 共用）
     var webdavCacheMap: [String: String] = [:]
 
-    // 视频播放
+    // 播放引擎：音频与视频统一使用 FSPlayer 内核
     @Published var videoEngine: VideoPlayerEngine? = nil
     @Published var showVideoPlayer: Bool = false
     @Published var videoMediaTitle: String = ""
+    /// 音频播放时 FSPlayer 的隐藏渲染宿主（纯音频无画面，但仍需一个 UIView 承载播放器）
+    private var audioRenderHost: UIView?
 
     let lanServer = LANServer()
 
-    // 音频引擎
+    // 兼容旧代码保留；实际播放已统一走 FSPlayer 引擎
     private var player: AVAudioPlayer?
     private var progressTimer: AnyCancellable?
     private var stopTimer: AnyCancellable?
@@ -179,12 +181,14 @@ class AppState: ObservableObject {
             switch type {
             case .began:
                 self.player?.pause()
+                if let engine = self.videoEngine, engine.isPlaying { engine.togglePlay() }
             case .ended:
                 if self.isPlaying {
                     try? AVAudioSession.sharedInstance().setActive(
                         true, options: .notifyOthersOnDeactivation
                     )
-                    self.player?.play()
+                    if let engine = self.videoEngine, !engine.isPlaying { engine.togglePlay() }
+                    else { self.player?.play() }
                 }
             }
         }
@@ -534,15 +538,15 @@ class AppState: ObservableObject {
                 case .success(let items):
                     guard let idx = self.categories.firstIndex(where: { $0.id == id }) else { return }
                     self.webdavFolderItems[id] = items
-                    let mediaItems = items.filter { !$0.isDirectory && Song.isMediaFile($0.name) }
-                    // 用远端 URL 作为唯一标识，避免重复加载
-                    let existing = Set(self.categories[idx].songs.compactMap { $0.remoteURL })
+                    // 用户要求：进入目录后不按类型过滤，所有文件都直接显示出来，
+                    // 点击播放时再根据视频/音频扩展名分流。这里把所有非目录条目都转成 Song。
+                    let fileItems = items.filter { !$0.isDirectory }
                     var newSongs: [Song] = []
-                    for item in mediaItems {
-                        // 基于「当前目录真实 URL」解析 href，兼容绝对/相对/完整 URL 三种形态
-                        let urlString = WebDAVService.absoluteURL(from: item.href, base: dirURL)?.absoluteString
-                            ?? item.href
-                        if existing.contains(urlString) { continue }
+                    for item in fileItems {
+                        // 用解析阶段固化的绝对 URL，全程不再二次拼路径
+                        let urlString = item.absoluteURL.isEmpty
+                            ? (WebDAVService.absoluteURL(from: item.href, base: dirURL)?.absoluteString ?? item.href)
+                            : item.absoluteURL
                         let name = (item.name as NSString).deletingPathExtension
                         let isVideo = Song.isVideoFile(item.name)
                         let song = Song(
@@ -550,7 +554,7 @@ class AppState: ObservableObject {
                             artist: "WebDAV",
                             album: cat.name,
                             duration: 0,
-                            quality: isVideo ? "WebDAV · 网络视频" : "WebDAV · 网络音频",
+                            quality: isVideo ? "WebDAV · 网络视频" : (Song.isMediaFile(item.name) ? "WebDAV · 网络音频" : "WebDAV · 文件"),
                             remoteURL: urlString,
                             isVideo: isVideo,
                             sourceType: "webdav"
@@ -559,26 +563,35 @@ class AppState: ObservableObject {
                     }
                     self.categories[idx].songs = newSongs
                     self.save()
-                    let folderCount = items.count - (items.filter { !$0.isDirectory }).count
+                    let folderCount = items.filter { $0.isDirectory }.count
                     let videoCount = newSongs.filter { $0.isVideo }.count
-                    self.webdavMessages[id] = "连接成功 · \(newSongs.count) 个媒体（含 \(videoCount) 视频）/ \(folderCount) 个文件夹"
-                    self.toastMessage = "已加载 \(newSongs.count) 个网络媒体"
+                    self.webdavMessages[id] = "连接成功 · \(newSongs.count) 个文件（含 \(videoCount) 视频）/ \(folderCount) 个文件夹"
+                    self.toastMessage = "已加载 \(newSongs.count) 个网络文件"
                 }
             }
         }
     }
 
-    /// 进入 WebDAV 子文件夹：直接用服务器返回的 href 解析出真实 URL 压栈
+    /// 进入 WebDAV 子文件夹：直接用服务器返回的 href 在解析阶段固化的绝对 URL 压栈。
+    /// 绝不再用「base + 目录名」二次拼接 —— 那是多级目录路径错乱的根源。
     func enterWebDAVFolder(_ id: UUID, item: WebDAVItem) {
         guard item.isDirectory else { return }
         guard let cat = categories.first(where: { $0.id == id }),
-              let baseConfig = cat.webdav,
-              let currentURL = webdavCurrentURL(id, base: baseConfig),
-              let childURL = WebDAVService.absoluteURL(from: item.href, base: currentURL) else { return }
-        // URL 栈：根目录由 makeURL 得到，这里压入的是子目录的真实地址
+              let baseConfig = cat.webdav else { return }
+        // 优先用固化绝对 URL；旧数据没有该字段时才回退到基于当前目录的解析
+        let childURL: URL?
+        if !item.absoluteURL.isEmpty {
+            childURL = URL(string: item.absoluteURL)
+        } else if let currentURL = webdavCurrentURL(id, base: baseConfig) {
+            childURL = WebDAVService.absoluteURL(from: item.href, base: currentURL)
+        } else {
+            childURL = nil
+        }
+        guard let dirURL = childURL else { return }
+
         var urls = webdavDirectoryURLStacks[id] ?? []
         if urls.isEmpty, let root = WebDAVService.makeURL(baseConfig) { urls = [root] }
-        urls.append(childURL)
+        urls.append(dirURL)
         webdavDirectoryURLStacks[id] = urls
 
         // 路径文字栈仅用于界面显示
@@ -882,26 +895,40 @@ class AppState: ObservableObject {
         }
     }
 
-    /// 音频播放（本地 / WebDAV / SMB 下载后）
+    /// 音频播放：统一用 FSPlayer 内核（本地 / WebDAV 流式 / SMB 下载后）
     private func playAudio(_ song: Song) {
         if let remote = song.remoteURL, let config = webdavConfig(for: song) {
-            // WebDAV 网络音频：优先用已缓存文件，否则下载
-            if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
-                playLocalFile(URL(fileURLWithPath: cached), fallbackDuration: song.duration)
-            } else {
-                player = nil
-                webdavLoadProgress = 0
-                toastMessage = "正在加载网络音频…"
-                let item = WebDAVItem(name: (remote as NSString).lastPathComponent,
-                                      href: remote, size: 0, isDirectory: false)
-                downloadRemote(item: item, config: config, song: song) { [weak self] result in
-                    guard let self = self else { return }
-                    switch result {
-                    case .success(let localURL):
-                        self.playLocalFile(localURL, fallbackDuration: song.duration)
-                    case .failure(let err):
-                        self.isPlaying = false
-                        self.toastMessage = "加载失败：\(err.localizedDescription)"
+            switch config {
+            case .webdav(let c):
+                // WebDAV 网络音频：直接把带认证的流地址交给 FSPlayer 边下边播，不再等整文件下载
+                let content: String
+                if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
+                    content = cached
+                } else {
+                    content = WebDAVService.streamingURLString(remote: remote, config: c)
+                }
+                let headers = WebDAVService.authorizationHeader(c).map { "Authorization: \($0)\r\n" }
+                startMediaEngine(content: content, title: song.title, remoteURL: remote,
+                                 headers: headers, isAudio: true)
+            case .smb:
+                // SMBClient 不支持 HTTP 流式，下载到本地后交给 FSPlayer
+                if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
+                    startMediaEngine(content: cached, title: song.title, remoteURL: remote, isAudio: true)
+                } else {
+                    webdavLoadProgress = 0
+                    toastMessage = "正在加载网络音频…"
+                    let item = WebDAVItem(name: (remote as NSString).lastPathComponent,
+                                          href: remote, size: 0, isDirectory: false)
+                    downloadRemote(item: item, config: config, song: song) { [weak self] result in
+                        guard let self = self else { return }
+                        switch result {
+                        case .success(let localURL):
+                            self.startMediaEngine(content: localURL.path, title: song.title,
+                                                  remoteURL: remote, isAudio: true)
+                        case .failure(let err):
+                            self.isPlaying = false
+                            self.toastMessage = "加载失败：\(err.localizedDescription)"
+                        }
                     }
                 }
             }
@@ -911,19 +938,54 @@ class AppState: ObservableObject {
         if let name = song.fileName {
             let url = importedDir.appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: url.path) {
-                playLocalFile(url, fallbackDuration: song.duration)
+                startMediaEngine(content: url.path, title: song.title, isAudio: true)
             } else {
-                player = nil
+                isPlaying = false
                 toastMessage = "文件不存在，可能已被删除"
             }
         } else {
-            player = nil
+            isPlaying = false
         }
     }
 
-    /// 视频播放：
+    /// 获取/创建音频用的隐藏渲染宿主（FSPlayer 需要一个 UIView 承载渲染层）
+    private func audioHostView() -> UIView {
+        if let host = audioRenderHost { return host }
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        host.alpha = 0.01
+        host.isUserInteractionEnabled = false
+        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+           let window = scene.windows.first {
+            window.addSubview(host)
+        }
+        audioRenderHost = host
+        return host
+    }
+
+    /// 统一的 FSPlayer 引擎启动：音频/视频共用一套播放内核
+    private func startMediaEngine(content: String, title: String, remoteURL: String? = nil,
+                                  headers: String? = nil, isAudio: Bool) {
+        let engine = VideoPlayerEngine(content: content, title: title, remoteURL: remoteURL,
+                                       headers: headers, isAudio: isAudio)
+        engine.onFinished = { [weak self] in
+            DispatchQueue.main.async { self?.playNext(auto: true) }
+        }
+        videoEngine = engine
+        if isAudio {
+            // 音频：把渲染层挂到隐藏宿主，不弹出全屏视频页
+            engine.attach(to: audioHostView())
+            showVideoPlayer = false
+        } else {
+            // 视频：由 VideoRenderContainer 在视图出现后 attach
+            showVideoPlayer = true
+        }
+        isPlaying = true
+        updateNowPlayingInfo()
+    }
+
+    /// 视频播放（统一走 FSPlayer 内核）：
     /// - 本地视频直接用本地路径
-    /// - WebDAV 网络视频直接把带认证的流 URL 交给 FSPlayer 边下边播，立即弹出播放页
+    /// - WebDAV 网络视频用带 Authorization 头的流地址边下边播，立即弹出播放页
     /// - SMB 视频通过 SMBClient 下载到本地后再播放（SMBClient 不支持 HTTP 流式直连）
     private func playVideo(_ song: Song) {
         if let remote = song.remoteURL, let config = webdavConfig(for: song) {
@@ -936,11 +998,13 @@ class AppState: ObservableObject {
                 } else {
                     content = WebDAVService.streamingURLString(remote: remote, config: c)
                 }
-                startVideoEngine(content: content, title: song.title, remoteURL: remote)
+                let headers = WebDAVService.authorizationHeader(c).map { "Authorization: \($0)\r\n" }
+                startMediaEngine(content: content, title: song.title, remoteURL: remote,
+                                 headers: headers, isAudio: false)
                 return
             case .smb:
                 if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
-                    startVideoEngine(content: cached, title: song.title, remoteURL: remote)
+                    startMediaEngine(content: cached, title: song.title, remoteURL: remote, isAudio: false)
                     return
                 }
                 webdavLoadProgress = 0
@@ -951,7 +1015,8 @@ class AppState: ObservableObject {
                     guard let self = self else { return }
                     switch result {
                     case .success(let localURL):
-                        self.startVideoEngine(content: localURL.path, title: song.title, remoteURL: remote)
+                        self.startMediaEngine(content: localURL.path, title: song.title,
+                                              remoteURL: remote, isAudio: false)
                     case .failure(let err):
                         self.isPlaying = false
                         self.toastMessage = "视频加载失败：\(err.localizedDescription)"
@@ -963,7 +1028,7 @@ class AppState: ObservableObject {
         if let name = song.fileName {
             let url = importedDir.appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: url.path) {
-                startVideoEngine(content: url.path, title: song.title)
+                startMediaEngine(content: url.path, title: song.title, isAudio: false)
             } else {
                 isPlaying = false
                 toastMessage = "视频文件不存在，可能已被删除"
@@ -971,18 +1036,6 @@ class AppState: ObservableObject {
         } else {
             isPlaying = false
         }
-    }
-
-    /// 创建视频引擎并立即弹出全屏播放页（网络视频边下边播，不再等整文件下载）
-    private func startVideoEngine(content: String, title: String, remoteURL: String? = nil) {
-        let engine = VideoPlayerEngine(content: content, title: title, remoteURL: remoteURL)
-        engine.onFinished = { [weak self] in
-            DispatchQueue.main.async { self?.playNext(auto: true) }
-        }
-        videoEngine = engine
-        showVideoPlayer = true
-        isPlaying = true
-        updateNowPlayingInfo()
     }
 
     /// 从「正在播放」页打开视频播放页：若引擎已被释放则按当前媒体重建，保证一定能弹出真实画面
@@ -1048,17 +1101,12 @@ class AppState: ObservableObject {
 
     func togglePlay() {
         guard currentSong != nil else { return }
-        if currentSong?.isVideo == true, let engine = videoEngine {
+        if let engine = videoEngine {
+            // 音频/视频统一由 FSPlayer 引擎播放
             engine.togglePlay()
             isPlaying = engine.isPlaying
         } else {
             isPlaying.toggle()
-            if isPlaying {
-                try? AVAudioSession.sharedInstance().setActive(true)
-                player?.play()
-            } else {
-                player?.pause()
-            }
         }
         updateNowPlayingInfo()
     }
@@ -1068,6 +1116,8 @@ class AppState: ObservableObject {
         player = nil
         videoEngine?.detach()
         videoEngine = nil
+        // 清掉上一次音频渲染层，避免多个 FSPlayer 视图叠加
+        audioRenderHost?.subviews.forEach { $0.removeFromSuperview() }
         showVideoPlayer = false
         isPlaying = false
         playedSeconds = 0
@@ -1114,6 +1164,7 @@ class AppState: ObservableObject {
             player?.stop()
             videoEngine?.detach()
             videoEngine = nil
+            audioRenderHost?.subviews.forEach { $0.removeFromSuperview() }
             showVideoPlayer = false
             isPlaying = false
             playedSeconds = 0
@@ -1179,7 +1230,7 @@ class AppState: ObservableObject {
         progress = value
         let dur = durationSeconds > 0 ? durationSeconds : (currentSong?.duration ?? 0)
         playedSeconds = value * dur
-        if let engine = videoEngine, currentSong?.isVideo == true {
+        if let engine = videoEngine, dur > 0 {
             engine.seek(to: value * dur)
         } else if let p = player, dur > 0 {
             p.currentTime = value * dur
@@ -1198,26 +1249,17 @@ class AppState: ObservableObject {
             .autoconnect()
             .sink { [weak self] _ in
                 guard let self = self, self.isPlaying else { return }
-                if let engine = self.videoEngine, self.currentSong?.isVideo == true {
-                    // 视频：从视频引擎读取进度（结束由引擎回调 onFinished 处理）
+                // 音频/视频统一从 FSPlayer 引擎读取进度（结束由引擎回调 onFinished 处理）
+                if let engine = self.videoEngine {
                     self.playedSeconds = engine.currentTime
                     if engine.duration > 0 { self.durationSeconds = engine.duration }
                     self.progress = engine.duration > 0 ? engine.currentTime / engine.duration : 0
                 } else if let p = self.player {
+                    // 兼容旧路径：AVAudioPlayer（现已不再用于常规播放）
                     self.playedSeconds = p.currentTime
                     self.durationSeconds = p.duration
                     self.progress = p.duration > 0 ? p.currentTime / p.duration : 0
                     if !p.isPlaying && p.currentTime > 0 {
-                        // 自然播放结束
-                        self.playNext(auto: true)
-                    }
-                } else {
-                    // 无真实音频：按计时推进
-                    self.playedSeconds += 0.5
-                    if self.durationSeconds > 0 {
-                        self.progress = self.playedSeconds / self.durationSeconds
-                    }
-                    if self.playedSeconds >= self.durationSeconds && self.durationSeconds > 0 {
                         self.playNext(auto: true)
                     }
                 }

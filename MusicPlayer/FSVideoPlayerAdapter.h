@@ -24,6 +24,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithContent:(NSString *)content
                   containerView:(UIView *)containerView;
 
+/// 创建播放器（支持网络流自定义请求头，例如 WebDAV 的 Authorization）。
+/// headers 格式为完整的 HTTP 头文本，如 "Authorization: Basic xxx\r\n"，每行以 \r\n 结尾。
+- (instancetype)initWithContent:(NSString *)content
+                  containerView:(UIView *)containerView
+                        headers:(nullable NSString *)headers;
+
 - (void)prepareAndPlay;
 - (void)play;
 - (void)pause;
