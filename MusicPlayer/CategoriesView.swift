@@ -27,7 +27,7 @@ struct CategoriesView: View {
                 VStack(spacing: 16) {
                     // 顶部
                     HStack {
-                        Text("音乐分类").font(.title2.bold()).foregroundStyle(.white)
+                        Text("媒体分类").font(.title2.bold()).foregroundStyle(.white)
                         Spacer()
                         Button { showNewCategory = true } label: {
                             Label("新建分类", systemImage: "plus")
@@ -67,7 +67,7 @@ struct CategoriesView: View {
                             Image(systemName: "folder.badge.plus")
                                 .font(.system(size: 40)).foregroundStyle(Theme.sub.opacity(0.6))
                             Text("还没有分类").font(.headline).foregroundStyle(.white)
-                            Text("点击「新建分类」开始整理音乐")
+                            Text("点击「新建分类」开始整理音视频")
                                 .font(.caption).foregroundStyle(Theme.sub)
                         }
                         .frame(maxWidth: .infinity).padding(.vertical, 40)
@@ -79,11 +79,11 @@ struct CategoriesView: View {
                                 category: cat,
                                 isCurrent: state.currentCategoryId == cat.id,
                                 isLoading: state.webdavLoadingCategoryId == cat.id,
-                                status: cat.source == .webdav ? state.webdavMessages[cat.id] : nil,
+                                status: (cat.source == .webdav || cat.source == .smb) ? state.webdavMessages[cat.id] : nil,
                                 onTap: { enteredCategoryId = cat.id },
                                 onEdit: { editingCategory = cat },
                                 onReload: {
-                                    if cat.source == .webdav { state.reloadWebDAVCategory(cat.id) }
+                                    if cat.source == .webdav || cat.source == .smb { state.reloadWebDAVCategory(cat.id) }
                                 },
                                 onDelete: {
                                     let ok = state.deleteCategory(cat.id)
@@ -98,7 +98,7 @@ struct CategoriesView: View {
                         HStack(spacing: 8) {
                             Image(systemName: "plus").foregroundStyle(Theme.accent)
                             Text("新建分类").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                            Text("本地分类或 WebDAV 分类库").font(.caption).foregroundStyle(Theme.sub)
+                            Text("本地 / WebDAV / SMB 资源库").font(.caption).foregroundStyle(Theme.sub)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 16)
@@ -108,7 +108,7 @@ struct CategoriesView: View {
                         )
                     }
 
-                    Text("点击分类名称查看音乐列表 · 点击「修改」编辑名称或 WebDAV 配置 · 仅空分类可删除")
+                    Text("点击分类查看媒体列表（即播放队列）· 「修改」编辑分类配置 · 仅空分类可删除")
                         .font(.caption).foregroundStyle(Theme.sub.opacity(0.8))
                 }
                 .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
@@ -146,6 +146,12 @@ private struct NewCategorySheet: View {
     @State private var username = ""
     @State private var password = ""
     @State private var useHTTPS = false
+    @State private var smbHost = ""
+    @State private var smbPort = "445"
+    @State private var smbShare = ""
+    @State private var smbPath = "/"
+    @State private var smbUsername = ""
+    @State private var smbPassword = ""
     @State private var testing = false
     @State private var resultMessage = ""
 
@@ -161,6 +167,14 @@ private struct NewCategorySheet: View {
                 _username = State(initialValue: cfg.username)
                 _password = State(initialValue: cfg.password)
                 _useHTTPS = State(initialValue: cfg.useHTTPS)
+            }
+            if let cfg = cat.smb {
+                _smbHost = State(initialValue: cfg.host)
+                _smbPort = State(initialValue: String(cfg.port))
+                _smbShare = State(initialValue: cfg.share)
+                _smbPath = State(initialValue: cfg.path)
+                _smbUsername = State(initialValue: cfg.username)
+                _smbPassword = State(initialValue: cfg.password)
             }
         }
     }
@@ -186,7 +200,9 @@ private struct NewCategorySheet: View {
                             HStack(spacing: 10) {
                                 typeButton(t: .local, title: "本地分类", icon: "folder.fill")
                                     .disabled(editing != nil)
-                                typeButton(t: .webdav, title: "WebDAV 分类库", icon: "server.rack")
+                                typeButton(t: .webdav, title: "WebDAV", icon: "server.rack")
+                                    .disabled(editing != nil)
+                                typeButton(t: .smb, title: "SMB", icon: "externaldrive.connected.to.line.below")
                                     .disabled(editing != nil)
                             }
                         }
@@ -241,12 +257,48 @@ private struct NewCategorySheet: View {
                             .clipShape(RoundedRectangle(cornerRadius: 14))
                         }
 
+                        if type == .smb {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    Text("SMB 设置").font(.headline).foregroundStyle(.white)
+                                    Spacer()
+                                }
+                                field("主机地址", text: $smbHost, placeholder: "192.168.1.100 或 NAS 名称")
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text("端口").font(.caption).foregroundStyle(Theme.sub)
+                                        TextField("445", text: $smbPort)
+                                            .keyboardType(.numberPad)
+                                            .padding(12).background(Theme.card)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                            .foregroundStyle(.white)
+                                    }
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text("共享名").font(.caption).foregroundStyle(Theme.sub)
+                                        TextField("media", text: $smbShare)
+                                            .padding(12).background(Theme.card)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
+                                field("目录路径", text: $smbPath, placeholder: "/电影（可留空为共享根目录）")
+                                field("用户名", text: $smbUsername, placeholder: "用户名（可留空）")
+                                secureField("密码", text: $smbPassword, placeholder: "密码（可留空）")
+                                Text("将连接到 \(smbPreview)")
+                                    .font(.caption).foregroundStyle(Theme.accent)
+                                    .lineLimit(1)
+                            }
+                            .padding(14)
+                            .background(Theme.card2.opacity(0.5))
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
+
                         // 连接状态 / 结果提示（紧跟按钮上方，立即可见）
                         if testing || !resultMessage.isEmpty {
                             HStack(spacing: 8) {
                                 if testing {
                                     ProgressView().tint(Theme.accent)
-                                    Text("正在连接 \(previewURL) …")
+                                    Text("正在连接 \(type == .smb ? smbPreview : previewURL) …")
                                         .font(.caption).foregroundStyle(Theme.accent)
                                 } else {
                                     Image(systemName: resultMessage.hasPrefix("成功") ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -288,10 +340,11 @@ private struct NewCategorySheet: View {
     }
 
     private var buttonTitle: String {
+        let isRemote = type == .webdav || type == .smb
         if editing != nil {
-            return type == .webdav ? "连接并保存修改" : "保存修改"
+            return isRemote ? "连接并保存修改" : "保存修改"
         }
-        return type == .webdav ? "连接并创建分类库" : "创建分类"
+        return isRemote ? "连接并创建分类库" : "创建分类"
     }
 
     private var previewURL: String {
@@ -299,6 +352,10 @@ private struct NewCategorySheet: View {
         var p = path.isEmpty ? "/" : path
         if !p.hasPrefix("/") { p = "/" + p }
         return "\(scheme)://\(host.isEmpty ? "主机" : host):\(port)\(p)"
+    }
+
+    private var smbPreview: String {
+        "\\\\\(smbHost.isEmpty ? "主机" : smbHost)\\\(smbShare.isEmpty ? "共享名" : smbShare)\(smbPath)"
     }
 
     private func typeButton(t: CategorySource, title: String, icon: String) -> some View {
@@ -347,6 +404,17 @@ private struct NewCategorySheet: View {
             if type == .local {
                 state.updateCategory(id: editing.id, name: trimmed)
                 dismiss()
+            } else if type == .smb {
+                guard let config = makeSMBConfig() else { return }
+                testing = true
+                resultMessage = ""
+                state.updateSMBCategory(id: editing.id, name: trimmed, config: config) { ok, msg in
+                    DispatchQueue.main.async {
+                        testing = false
+                        resultMessage = (ok ? "成功：" : "") + msg
+                        if ok { DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { dismiss() } }
+                    }
+                }
             } else {
                 guard let config = makeConfig() else { return }
                 testing = true
@@ -355,15 +423,24 @@ private struct NewCategorySheet: View {
                     DispatchQueue.main.async {
                         testing = false
                         resultMessage = (ok ? "成功：" : "") + msg
-                        if ok {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { dismiss() }
-                        }
+                        if ok { DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { dismiss() } }
                     }
                 }
             }
         } else if type == .local {
             state.addCategory(name: trimmed)
             dismiss()
+        } else if type == .smb {
+            guard let config = makeSMBConfig() else { return }
+            testing = true
+            resultMessage = ""
+            state.addSMBCategory(name: trimmed, config: config) { ok, _, msg in
+                DispatchQueue.main.async {
+                    testing = false
+                    resultMessage = (ok ? "成功：" : "") + msg
+                    if ok { DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { dismiss() } }
+                }
+            }
         } else {
             guard let config = makeConfig() else { return }
             testing = true
@@ -372,9 +449,7 @@ private struct NewCategorySheet: View {
                 DispatchQueue.main.async {
                     testing = false
                     resultMessage = (ok ? "成功：" : "") + msg
-                    if ok {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { dismiss() }
-                    }
+                    if ok { DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { dismiss() } }
                 }
             }
         }
@@ -393,6 +468,25 @@ private struct NewCategorySheet: View {
                             password: password,
                             useHTTPS: useHTTPS)
     }
+
+    private func makeSMBConfig() -> SMBConfig? {
+        let h = smbHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let share = smbShare.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !h.isEmpty else {
+            resultMessage = "请填写主机地址"
+            return nil
+        }
+        guard !share.isEmpty else {
+            resultMessage = "请填写共享名"
+            return nil
+        }
+        return SMBConfig(host: h,
+                         port: Int(smbPort.trimmingCharacters(in: .whitespaces)) ?? 445,
+                         share: share,
+                         path: smbPath.trimmingCharacters(in: .whitespaces),
+                         username: smbUsername,
+                         password: smbPassword)
+    }
 }
 
 // MARK: - 分类音乐列表：多选删除 / WebDAV 重新加载
@@ -405,11 +499,11 @@ struct CategorySongsView: View {
 
     private var category: Category? { state.categories.first { $0.id == categoryId } }
     private var songs: [Song] { category?.songs ?? [] }
-    private var isWebDAV: Bool { category?.source == .webdav }
+    private var isRemote: Bool { category?.source == .webdav || category?.source == .smb }
     private var isLoading: Bool { state.webdavLoadingCategoryId == categoryId }
     private var inSubfolder: Bool { !(state.webdavPathStacks[categoryId]?.isEmpty ?? true) }
     private var folders: [WebDAVItem] {
-        isWebDAV ? (state.webdavFolderItems[categoryId]?.filter { $0.isDirectory } ?? []) : []
+        isRemote ? (state.webdavFolderItems[categoryId]?.filter { $0.isDirectory } ?? []) : []
     }
 
     var body: some View {
@@ -418,7 +512,7 @@ struct CategorySongsView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
                     Button {
-                        if isWebDAV && inSubfolder {
+                        if isRemote && inSubfolder {
                             state.goUpWebDAVFolder(categoryId)
                         } else {
                             dismiss()
@@ -427,23 +521,23 @@ struct CategorySongsView: View {
                         HStack(spacing: 2) {
                             Image(systemName: "chevron.left")
                                 .font(.title3.weight(.semibold)).foregroundStyle(.white)
-                            if isWebDAV && inSubfolder {
+                            if isRemote && inSubfolder {
                                 Text("上一级").font(.caption).foregroundStyle(.white)
                             }
                         }
                         .frame(minWidth: 36, minHeight: 36)
                         .background(Theme.card).clipShape(Capsule())
-                        .padding(.leading, isWebDAV && inSubfolder ? -8 : 0)
+                        .padding(.leading, isRemote && inSubfolder ? -8 : 0)
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(category?.name ?? "分类").font(.title3.bold()).foregroundStyle(.white)
-                        Text(isWebDAV ? "\(songs.count) 首 · \(state.webdavPathText(categoryId))"
+                        Text(isRemote ? "\(songs.count) 首 · \(state.webdavPathText(categoryId))"
                                       : "\(songs.count) 首歌曲")
                             .font(.caption).foregroundStyle(Theme.sub)
                             .lineLimit(1)
                     }
                     Spacer()
-                    if isWebDAV {
+                    if isRemote {
                         Button { state.reloadWebDAVCategory(categoryId) } label: {
                             Image(systemName: "arrow.clockwise")
                                 .font(.title3).foregroundStyle(Theme.accent)
@@ -461,10 +555,10 @@ struct CategorySongsView: View {
                 if isLoading {
                     VStack(spacing: 10) {
                         ProgressView().tint(Theme.accent)
-                        Text("正在加载 WebDAV 目录…").font(.caption).foregroundStyle(Theme.sub)
+                        Text("正在加载网络目录…").font(.caption).foregroundStyle(Theme.sub)
                     }
                     .frame(maxWidth: .infinity).padding(.vertical, 20)
-                } else if isWebDAV, !state.webdavError.isEmpty {
+                } else if isRemote, !state.webdavError.isEmpty {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.red)
                         Text(state.webdavError).font(.caption).foregroundStyle(.white)
@@ -509,9 +603,26 @@ struct CategorySongsView: View {
                                         .foregroundStyle(selected.contains(song.id) ? Theme.accent : Theme.sub)
                                         .onTapGesture { toggleSelect(song.id) }
                                 }
-                                AlbumArt(title: song.title, image: state.artwork(for: song), size: 44)
+                                if song.isVideo {
+                                    Image(systemName: "video.fill")
+                                        .font(.title3).foregroundStyle(Theme.accent)
+                                        .frame(width: 44, height: 44)
+                                        .background(Theme.accent.opacity(0.12))
+                                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                                } else {
+                                    AlbumArt(title: song.title, image: state.artwork(for: song), size: 44)
+                                }
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(song.title).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                    HStack(spacing: 4) {
+                                        Text(song.title).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        if song.isVideo {
+                                            Text("视频").font(.caption2.weight(.semibold))
+                                                .foregroundStyle(Theme.accent)
+                                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                                .background(Theme.accent.opacity(0.14)).clipShape(Capsule())
+                                        }
+                                    }
                                     Text(song.artist).font(.caption).foregroundStyle(Theme.sub)
                                 }
                                 Spacer()
@@ -543,13 +654,13 @@ struct CategorySongsView: View {
                             VStack(spacing: 10) {
                                 Image(systemName: "music.note.list")
                                     .font(.system(size: 40)).foregroundStyle(Theme.sub.opacity(0.6))
-                                Text(isWebDAV ? "目录中没有音频文件" : "该分类还没有音乐")
+                                Text(isRemote ? "目录中没有音视频文件" : "该分类还没有媒体文件")
                                     .font(.subheadline).foregroundStyle(Theme.sub)
-                                if isWebDAV, let msg = state.webdavMessages[categoryId], !msg.isEmpty {
+                                if isRemote, let msg = state.webdavMessages[categoryId], !msg.isEmpty {
                                     Text(msg).font(.caption).foregroundStyle(Theme.sub)
                                         .multilineTextAlignment(.center)
                                 }
-                                if isWebDAV {
+                                if isRemote {
                                     Button("重新加载") { state.reloadWebDAVCategory(categoryId) }
                                         .font(.caption).foregroundStyle(Theme.accent)
                                 }
@@ -571,7 +682,7 @@ struct CategorySongsView: View {
                             selected.removeAll()
                             editing = false
                         } label: {
-                            Label("删除所选 \(selected.count) 首", systemImage: "trash")
+                            Label("删除所选 \(selected.count) 项", systemImage: "trash")
                                 .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                                 .padding(.horizontal, 16).padding(.vertical, 10)
                                 .background(selected.isEmpty ? Theme.sub.opacity(0.4) : Theme.red)
@@ -584,7 +695,7 @@ struct CategorySongsView: View {
                 }
             }
         }
-        .onAppear { if isWebDAV { state.reloadWebDAVCategory(categoryId) } }
+        .onAppear { if isRemote { state.reloadWebDAVCategory(categoryId) } }
     }
 
     private func toggleSelect(_ id: UUID) {
@@ -607,7 +718,7 @@ private struct CategoryRow: View {
             // 点击名称进入
             Button(action: onTap) {
                 HStack(spacing: 12) {
-                    Image(systemName: category.source == .webdav ? "server.rack" : "folder.fill")
+                    Image(systemName: category.source == .webdav ? "server.rack" : category.source == .smb ? "externaldrive.connected.to.line.below" : "folder.fill")
                         .font(.title3).foregroundStyle(isCurrent ? Theme.accent : Theme.sub)
                         .frame(width: 34, height: 34)
                         .background(isCurrent ? Theme.accent.opacity(0.15) : Theme.card2)
@@ -615,14 +726,15 @@ private struct CategoryRow: View {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
                             Text(category.name).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                            if category.source == .webdav {
-                                Text("WebDAV").font(.caption2.weight(.semibold))
+                            if category.source == .webdav || category.source == .smb {
+                                Text(category.source == .smb ? "SMB" : "WebDAV")
+                                    .font(.caption2.weight(.semibold))
                                     .foregroundStyle(Theme.accent)
                                     .padding(.horizontal, 6).padding(.vertical, 2)
                                     .background(Theme.accent.opacity(0.12)).clipShape(Capsule())
                             }
                         }
-                        Text("\(category.songs.count) 首歌曲 · 点击查看列表")
+                        Text("\(category.songs.count) 个媒体 · 点击查看列表")
                             .font(.caption).foregroundStyle(Theme.sub)
                         if let status = status, !status.isEmpty {
                             Text(status)
@@ -644,8 +756,8 @@ private struct CategoryRow: View {
                 }
             }
             .buttonStyle(.plain)
-            // WebDAV 重新加载
-            if category.source == .webdav {
+            // 网络分类重新加载
+            if category.source == .webdav || category.source == .smb {
                 Button(action: onReload) {
                     Image(systemName: "arrow.clockwise")
                         .font(.subheadline).foregroundStyle(Theme.accent)

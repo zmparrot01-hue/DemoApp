@@ -17,11 +17,14 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     var quality: String           // 音质描述
     var fileName: String?         // Documents/imported 中的文件名（本地）
     var artworkFile: String?      // Documents/artwork 中缓存的封面文件名
-    var remoteURL: String?        // WebDAV 远端文件完整 URL
+    var remoteURL: String?        // WebDAV / SMB 远端资源唯一 URL（供缓存与去重）
+    var isVideo: Bool = false     // 是否为视频文件
+    var sourceType: String = "local"  // local / webdav / smb
 
     init(id: UUID = UUID(), title: String, artist: String = "未知艺术家", album: String = "",
          duration: Double = 0, quality: String = "本地文件", fileName: String? = nil,
-         artworkFile: String? = nil, remoteURL: String? = nil) {
+         artworkFile: String? = nil, remoteURL: String? = nil, isVideo: Bool = false,
+         sourceType: String = "local") {
         self.id = id
         self.title = title
         self.artist = artist
@@ -31,10 +34,23 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
         self.fileName = fileName
         self.artworkFile = artworkFile
         self.remoteURL = remoteURL
+        self.isVideo = isVideo
+        self.sourceType = sourceType
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, artist, album, duration, quality, fileName, artworkFile, remoteURL
+        case id, title, artist, album, duration, quality, fileName, artworkFile, remoteURL, isVideo, sourceType
+    }
+
+    /// 根据扩展名判断是否为视频（用于导入与远端目录）
+    static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "avi", "mkv", "ts", "wmv", "flv", "webm", "mpg", "mpeg", "3gp"]
+    static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "wav", "flac", "ogg", "aiff", "aif", "alac", "wma"]
+    static func isVideoFile(_ name: String) -> Bool {
+        videoExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
+    static func isMediaFile(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
+        return videoExtensions.contains(ext) || audioExtensions.contains(ext)
     }
 
     init(from decoder: Decoder) throws {
@@ -48,6 +64,8 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
         fileName = try? c.decode(String.self, forKey: .fileName)
         artworkFile = try? c.decode(String.self, forKey: .artworkFile)
         remoteURL = try? c.decode(String.self, forKey: .remoteURL)
+        isVideo = (try? c.decode(Bool.self, forKey: .isVideo)) ?? false
+        sourceType = (try? c.decode(String.self, forKey: .sourceType)) ?? "local"
     }
 
     var durationText: String {
@@ -72,6 +90,46 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
 enum CategorySource: String, Codable {
     case local = "local"
     case webdav = "webdav"
+    case smb = "smb"
+}
+
+// SMB 连接配置
+struct SMBConfig: Codable, Equatable, Hashable {
+    var host: String          // 主机地址（不含 \\ 与端口）
+    var port: Int             // 默认 445
+    var share: String         // 共享名，如 Public / media
+    var path: String          // 共享内路径，如 /电影
+    var username: String
+    var password: String
+
+    init(host: String, port: Int = 445, share: String = "", path: String = "/",
+         username: String = "", password: String = "") {
+        self.host = host
+        self.port = port
+        self.share = share
+        self.path = path
+        self.username = username
+        self.password = password
+    }
+
+    /// 规范化共享内路径：去掉首尾斜杠，SMBClient 的 listDirectory 使用相对路径
+    var normalizedPath: String {
+        var p = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        while p.hasPrefix("/") { p = String(p.dropFirst()) }
+        while p.hasSuffix("/") { p = String(p.dropLast()) }
+        return p
+    }
+
+    var displayAddress: String {
+        "\\\\\(host)\\\(share)\(path)"
+    }
+
+    /// 远端资源唯一标识，作为 Song.remoteURL 与缓存 key
+    func remoteURLString(for filePath: String) -> String {
+        let clean = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return "smb://\(host):\(port)/\(share)/\(clean)"
+    }
 }
 
 // WebDAV 连接配置
@@ -114,18 +172,21 @@ struct Category: Identifiable, Codable, Equatable {
     var songs: [Song]
     var source: CategorySource
     var webdav: WebDAVConfig?
+    var smb: SMBConfig?
 
     init(id: UUID = UUID(), name: String, songs: [Song] = [],
-         source: CategorySource = .local, webdav: WebDAVConfig? = nil) {
+         source: CategorySource = .local, webdav: WebDAVConfig? = nil,
+         smb: SMBConfig? = nil) {
         self.id = id
         self.name = name
         self.songs = songs
         self.source = source
         self.webdav = webdav
+        self.smb = smb
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, songs, source, webdav
+        case id, name, songs, source, webdav, smb
     }
 
     init(from decoder: Decoder) throws {
@@ -135,7 +196,14 @@ struct Category: Identifiable, Codable, Equatable {
         songs = (try? c.decode([Song].self, forKey: .songs)) ?? []
         source = (try? c.decode(CategorySource.self, forKey: .source)) ?? .local
         webdav = try? c.decode(WebDAVConfig.self, forKey: .webdav)
+        smb = try? c.decode(SMBConfig.self, forKey: .smb)
     }
+}
+
+// 网络资源统一配置（下载时分流 WebDAV / SMB）
+enum RemoteConfig {
+    case webdav(WebDAVConfig)
+    case smb(SMBConfig)
 }
 
 // 自动停止状态

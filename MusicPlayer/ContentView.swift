@@ -2,7 +2,7 @@
 //  ContentView.swift
 //  MusicPlayer
 //
-//  四项标签栏 + 自动停止页 + 全局提示
+//  三项标签栏 + 全屏视频播放 + 自动停止页 + 全局提示
 //
 
 import SwiftUI
@@ -24,17 +24,20 @@ struct ContentView: View {
             NowPlayingView()
                 .tabItem { Label("正在播放", systemImage: "music.note") }
                 .tag(0)
-            QueueView()
-                .tabItem { Label("播放队列", systemImage: "list.bullet") }
-                .tag(1)
             CategoriesView()
-                .tabItem { Label("音乐分类", systemImage: "folder") }
+                .tabItem { Label("媒体分类", systemImage: "folder") }
                 .tag(2)
             UploadView()
                 .tabItem { Label("音乐导入", systemImage: "square.and.arrow.up") }
                 .tag(3)
         }
         .tint(Theme.accent)
+        .fullScreenCover(isPresented: $state.showVideoPlayer) {
+            if let engine = state.videoEngine {
+                VideoPlayerView(engine: engine)
+                    .environmentObject(state)
+            }
+        }
         .fullScreenCover(isPresented: $state.showAutoStop) {
             AutoStopView()
                 .environmentObject(state)

@@ -38,20 +38,25 @@ class AppState: ObservableObject {
     @Published var toastMessage: String = ""
     @Published var selectedTab: Int = 0
 
-    // WebDAV
+    // WebDAV / SMB 网络资源库
     @Published var webdavLoadingCategoryId: UUID? = nil
     @Published var webdavLoadProgress: Double = 0
     @Published var webdavError: String = ""
-    /// 每个 WebDAV 分类最近一次连接/加载结果（UI 上直接可见）
+    /// 每个网络分类最近一次连接/加载结果（UI 上直接可见）
     @Published var webdavMessages: [UUID: String] = [:]
     /// 封面缓存更新版本号，用于驱动 SwiftUI 刷新
     @Published var artworkVersion: Int = 0
-    /// WebDAV 目录浏览：每个分类当前所在的子目录栈 / 该目录原始条目（含文件夹）
+    /// 网络目录浏览：每个分类当前所在的子目录栈 / 该目录原始条目（含文件夹）
     @Published var webdavPathStacks: [UUID: [String]] = [:]
     @Published var webdavFolderItems: [UUID: [WebDAVItem]] = [:]
 
-    /// remoteURL -> 本地缓存文件路径
+    /// remoteURL -> 本地缓存文件路径（WebDAV 与 SMB 共用）
     var webdavCacheMap: [String: String] = [:]
+
+    // 视频播放
+    @Published var videoEngine: VideoPlayerEngine? = nil
+    @Published var showVideoPlayer: Bool = false
+    @Published var videoMediaTitle: String = ""
 
     let lanServer = LANServer()
 
@@ -278,7 +283,92 @@ class AppState: ObservableObject {
         }
     }
 
-    /// 修改分类名称（本地 / WebDAV 通用）
+    /// 新建 SMB 分类（返回新建分类 id 与连接结果，带超时看门狗）
+    func addSMBCategory(name: String, config: SMBConfig,
+                        completion: @escaping (Bool, UUID?, String) -> Void) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            completion(false, nil, "分类名称不能为空")
+            return
+        }
+        let lock = NSLock()
+        var finished = false
+        let finish: (Bool, UUID?, String) -> Void = { ok, cid, msg in
+            lock.lock()
+            if finished { lock.unlock(); return }
+            finished = true
+            lock.unlock()
+            completion(ok, cid, msg)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+            finish(false, nil, "连接超时（15 秒），请检查主机、共享名与网络")
+        }
+        SMBApiService.testConnection(config: config) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else {
+                    finish(false, nil, "页面已关闭，请重试")
+                    return
+                }
+                switch result {
+                case .success:
+                    let cat = Category(name: trimmed, source: .smb, smb: config)
+                    self.categories.append(cat)
+                    self.save()
+                    self.webdavMessages[cat.id] = "连接成功，正在加载目录…"
+                    finish(true, cat.id, "连接成功，正在加载目录…")
+                    self.loadSMBCategory(cat.id)
+                case .failure(let err):
+                    finish(false, nil, err.localizedDescription)
+                }
+            }
+        }
+    }
+
+    /// 修改 SMB 分类配置
+    func updateSMBCategory(id: UUID, name: String, config: SMBConfig,
+                           completion: @escaping (Bool, String) -> Void) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            completion(false, "分类名称不能为空")
+            return
+        }
+        let lock = NSLock()
+        var finished = false
+        let finish: (Bool, String) -> Void = { ok, msg in
+            lock.lock()
+            if finished { lock.unlock(); return }
+            finished = true
+            lock.unlock()
+            completion(ok, msg)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+            finish(false, "连接超时（15 秒），请检查主机、共享名与网络")
+        }
+        SMBApiService.testConnection(config: config) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { finish(false, "页面已关闭"); return }
+                switch result {
+                case .success:
+                    guard let idx = self.categories.firstIndex(where: { $0.id == id }) else {
+                        finish(false, "分类不存在")
+                        return
+                    }
+                    self.categories[idx].name = trimmed
+                    self.categories[idx].smb = config
+                    self.webdavPathStacks[id] = nil
+                    self.save()
+                    self.webdavMessages[id] = "保存成功，正在重新加载目录…"
+                    finish(true, "保存成功，正在重新加载目录…")
+                    self.loadSMBCategory(id)
+                case .failure(let err):
+                    self.webdavMessages[id] = "连接失败：\(err.localizedDescription)"
+                    finish(false, err.localizedDescription)
+                }
+            }
+        }
+    }
+
+    /// 修改分类名称（本地 / WebDAV / SMB 通用）
     func updateCategory(id: UUID, name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -333,9 +423,77 @@ class AppState: ObservableObject {
         }
     }
 
-    /// 重新测试并加载某个 WebDAV 分类
+    /// 重新测试并加载某个网络分类（WebDAV / SMB）
     func reloadWebDAVCategory(_ id: UUID) {
-        loadWebDAVCategory(id)
+        guard let cat = categories.first(where: { $0.id == id }) else { return }
+        if cat.source == .smb { loadSMBCategory(id) }
+        else { loadWebDAVCategory(id) }
+    }
+
+    /// SMB 当前所在目录（基础路径 + 已进入子目录）
+    private func smbConfigAtCurrentPath(_ id: UUID, base: SMBConfig) -> SMBConfig {
+        var cfg = base
+        let stack = webdavPathStacks[id] ?? []
+        guard !stack.isEmpty else { return cfg }
+        var p = cfg.path
+        if !p.hasSuffix("/") { p += "/" }
+        cfg.path = p + stack.joined(separator: "/")
+        return cfg
+    }
+
+    /// 加载当前 SMB 目录（音视频作为媒体项，文件夹单独展示供进入）
+    func loadSMBCategory(_ id: UUID) {
+        guard let cat = categories.first(where: { $0.id == id }),
+              cat.source == .smb, let baseConfig = cat.smb else { return }
+        let stack = webdavPathStacks[id] ?? []
+        let baseConfigAtPath = smbConfigAtCurrentPath(id, base: baseConfig)
+        let listPath = stack.isEmpty ? baseConfigAtPath.normalizedPath : baseConfigAtPath.normalizedPath
+
+        webdavLoadingCategoryId = id
+        webdavLoadProgress = 0
+        webdavError = ""
+        webdavMessages[id] = "正在连接 SMB 并扫描目录…"
+
+        SMBApiService.listItems(config: baseConfigAtPath, path: listPath) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.webdavLoadingCategoryId = nil
+                switch result {
+                case .failure(let err):
+                    self.webdavError = err.localizedDescription
+                    self.webdavMessages[id] = "加载失败：\(err.localizedDescription)"
+                    self.toastMessage = "SMB 加载失败：\(err.localizedDescription)"
+                case .success(let items):
+                    guard let idx = self.categories.firstIndex(where: { $0.id == id }) else { return }
+                    self.webdavFolderItems[id] = items
+                    let mediaItems = items.filter { !$0.isDirectory }
+                    let existing = Set(self.categories[idx].songs.compactMap { $0.remoteURL })
+                    var newSongs: [Song] = []
+                    for item in mediaItems {
+                        let urlString = baseConfigAtPath.remoteURLString(for: item.href)
+                        if existing.contains(urlString) { continue }
+                        let name = (item.name as NSString).deletingPathExtension
+                        let isVideo = Song.isVideoFile(item.name)
+                        let song = Song(
+                            title: name,
+                            artist: "SMB",
+                            album: cat.name,
+                            duration: 0,
+                            quality: isVideo ? "SMB · 网络视频" : "SMB · 网络音频",
+                            remoteURL: urlString,
+                            isVideo: isVideo,
+                            sourceType: "smb"
+                        )
+                        newSongs.append(song)
+                    }
+                    self.categories[idx].songs = newSongs
+                    self.save()
+                    let folderCount = items.count - mediaItems.count
+                    self.webdavMessages[id] = "连接成功 · \(newSongs.count) 个媒体 / \(folderCount) 个文件夹"
+                    self.toastMessage = "已加载 \(newSongs.count) 个网络媒体"
+                }
+            }
+        }
     }
 
     /// WebDAV 当前所在目录（基础路径 + 已进入的子目录）
@@ -408,7 +566,7 @@ class AppState: ObservableObject {
         var stack = webdavPathStacks[id] ?? []
         stack.append(name)
         webdavPathStacks[id] = stack
-        loadWebDAVCategory(id)
+        reloadWebDAVCategory(id)
     }
 
     /// 返回 WebDAV 上一级目录
@@ -417,15 +575,19 @@ class AppState: ObservableObject {
         guard !stack.isEmpty else { return }
         stack.removeLast()
         webdavPathStacks[id] = stack
-        loadWebDAVCategory(id)
+        reloadWebDAVCategory(id)
     }
 
-    /// 当前 WebDAV 目录的可读路径
+    /// 当前网络目录的可读路径（WebDAV / SMB）
     func webdavPathText(_ id: UUID) -> String {
-        guard let cat = categories.first(where: { $0.id == id }), let config = cat.webdav else { return "" }
+        guard let cat = categories.first(where: { $0.id == id }) else { return "" }
+        let basePath: String
+        if cat.source == .smb, let c = cat.smb { basePath = c.path }
+        else if let c = cat.webdav { basePath = c.path }
+        else { return "" }
         let stack = webdavPathStacks[id] ?? []
-        guard !stack.isEmpty else { return config.path }
-        var p = config.path
+        guard !stack.isEmpty else { return basePath }
+        var p = basePath
         if !p.hasSuffix("/") { p += "/" }
         return p + stack.joined(separator: "/")
     }
@@ -434,7 +596,7 @@ class AppState: ObservableObject {
     func deleteCategory(_ id: UUID) -> Bool {
         guard let cat = categories.first(where: { $0.id == id }) else { return false }
         if !cat.songs.isEmpty {
-            toastMessage = "「\(cat.name)」下还有 \(cat.songs.count) 首音乐，请先删除音乐"
+            toastMessage = "「\(cat.name)」下还有 \(cat.songs.count) 个媒体文件，请先删除"
             return false
         }
         categories.removeAll { $0.id == id }
@@ -470,7 +632,10 @@ class AppState: ObservableObject {
         }
         if !newSongs.isEmpty {
             addSongs(newSongs, to: categoryId)
-            toastMessage = "已导入 \(newSongs.count) 首音乐"
+            let videoCount = newSongs.filter { $0.isVideo }.count
+            toastMessage = videoCount > 0
+                ? "已导入 \(newSongs.count) 个媒体（含 \(videoCount) 个视频）"
+                : "已导入 \(newSongs.count) 首音乐"
         }
     }
 
@@ -498,7 +663,8 @@ class AppState: ObservableObject {
 
     private func importOne(url: URL) -> Song? {
         let ext = url.pathExtension.lowercased()
-        guard ["mp3", "m4a", "aac", "wav", "flac", "mp4"].contains(ext) else { return nil }
+        guard Song.isMediaFile(url.lastPathComponent) else { return nil }
+        let isVideo = Song.isVideoFile(url.lastPathComponent)
 
         let uniqueName = "\(UUID().uuidString).\(ext)"
         let dest = importedDir.appendingPathComponent(uniqueName)
@@ -539,13 +705,23 @@ class AppState: ObservableObject {
             }
         }
 
-        let quality = qualityText(for: ext)
-        return Song(title: title, artist: artist, album: "本地音乐",
+        let quality = qualityText(for: ext, isVideo: isVideo)
+        return Song(title: title, artist: artist, album: isVideo ? "本地视频" : "本地音乐",
                     duration: duration, quality: quality,
-                    fileName: uniqueName, artworkFile: artworkFile)
+                    fileName: uniqueName, artworkFile: artworkFile,
+                    isVideo: isVideo, sourceType: "local")
     }
 
-    private func qualityText(for ext: String) -> String {
+    private func qualityText(for ext: String, isVideo: Bool = false) -> String {
+        if isVideo {
+            switch ext {
+            case "mkv": return "MKV · 视频"
+            case "mov": return "MOV · 视频"
+            case "avi": return "AVI · 视频"
+            case "mp4", "m4v": return "MP4 · 视频"
+            default: return "\(ext.uppercased()) · 视频"
+            }
+        }
         switch ext {
         case "flac": return "FLAC · 无损"
         case "wav": return "WAV · 无损"
@@ -631,13 +807,25 @@ class AppState: ObservableObject {
 
     // MARK: - 播放
     func play(_ song: Song) {
+        // 切换媒体时先停掉上一条
+        stopPlayback(silent: true)
         currentSong = song
         playedSeconds = 0
         progress = 0
         durationSeconds = song.duration
         isPlaying = true
+        videoMediaTitle = song.title
         updateNowPlayingInfo()
 
+        if song.isVideo {
+            playVideo(song)
+            return
+        }
+        playAudio(song)
+    }
+
+    /// 音频播放（本地 / WebDAV / SMB 下载后）
+    private func playAudio(_ song: Song) {
         if let remote = song.remoteURL, let config = webdavConfig(for: song) {
             // WebDAV 网络音频：优先用已缓存文件，否则下载
             if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
@@ -648,25 +836,16 @@ class AppState: ObservableObject {
                 toastMessage = "正在加载网络音频…"
                 let item = WebDAVItem(name: (remote as NSString).lastPathComponent,
                                       href: remote, size: 0, isDirectory: false)
-                WebDAVService.download(item: item, config: config,
-                                       progress: { [weak self] p in
-                                           DispatchQueue.main.async { self?.webdavLoadProgress = p }
-                                       },
-                                       completion: { [weak self] result in
-                                           DispatchQueue.main.async {
-                                               guard let self = self else { return }
-                                               // 只处理仍是当前歌曲的请求
-                                               guard self.currentSong?.id == song.id else { return }
-                                               switch result {
-                                               case .success(let localURL):
-                                                   self.webdavCacheMap[remote] = localURL.path
-                                                   self.playLocalFile(localURL, fallbackDuration: song.duration)
-                                               case .failure(let err):
-                                                   self.isPlaying = false
-                                                   self.toastMessage = "加载失败：\(err.localizedDescription)"
-                                               }
-                                           }
-                                       })
+                downloadRemote(item: item, config: config, song: song) { [weak self] result in
+                    guard let self = self else { return }
+                    switch result {
+                    case .success(let localURL):
+                        self.playLocalFile(localURL, fallbackDuration: song.duration)
+                    case .failure(let err):
+                        self.isPlaying = false
+                        self.toastMessage = "加载失败：\(err.localizedDescription)"
+                    }
+                }
             }
             return
         }
@@ -681,6 +860,78 @@ class AppState: ObservableObject {
             }
         } else {
             player = nil
+        }
+    }
+
+    /// 视频播放：网络资源先下载到本地，再把本地路径交给 FSPlayer
+    private func playVideo(_ song: Song) {
+        if let remote = song.remoteURL, let config = webdavConfig(for: song) {
+            if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
+                startVideoEngine(content: cached, title: song.title)
+                return
+            }
+            webdavLoadProgress = 0
+            toastMessage = "正在加载网络视频…"
+            let item = WebDAVItem(name: (remote as NSString).lastPathComponent,
+                                  href: remote, size: 0, isDirectory: false)
+            downloadRemote(item: item, config: config, song: song) { [weak self] result in
+                guard let self = self else { return }
+                switch result {
+                case .success(let localURL):
+                    self.startVideoEngine(content: localURL.path, title: song.title)
+                case .failure(let err):
+                    self.isPlaying = false
+                    self.toastMessage = "视频加载失败：\(err.localizedDescription)"
+                }
+            }
+            return
+        }
+        if let name = song.fileName {
+            let url = importedDir.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: url.path) {
+                startVideoEngine(content: url.path, title: song.title)
+            } else {
+                isPlaying = false
+                toastMessage = "视频文件不存在，可能已被删除"
+            }
+        } else {
+            isPlaying = false
+        }
+    }
+
+    /// 创建视频引擎并弹出全屏播放页
+    private func startVideoEngine(content: String, title: String) {
+        let engine = VideoPlayerEngine(content: content, title: title, remoteURL: currentSong?.remoteURL)
+        engine.onFinished = { [weak self] in
+            DispatchQueue.main.async { self?.playNext(auto: true) }
+        }
+        videoEngine = engine
+        showVideoPlayer = true
+        isPlaying = true
+        updateNowPlayingInfo()
+    }
+
+    /// 网络资源下载（WebDAV / SMB 自动分流），成功后写入缓存映射
+    private func downloadRemote(item: WebDAVItem, config: RemoteConfig, song: Song,
+                                completion: @escaping (Result<URL, Error>) -> Void) {
+        let progress: (Double) -> Void = { [weak self] p in
+            DispatchQueue.main.async { self?.webdavLoadProgress = p }
+        }
+        let finish: (Result<URL, Error>) -> Void = { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard self.currentSong?.id == song.id else { return }
+                if case .success(let url) = result {
+                    self.webdavCacheMap[song.remoteURL ?? ""] = url.path
+                }
+                completion(result)
+            }
+        }
+        switch config {
+        case .webdav(let c):
+            WebDAVService.download(item: item, config: c, progress: progress, completion: finish)
+        case .smb(let c):
+            SMBApiService.download(item: item, config: c, progress: progress, completion: finish)
         }
     }
 
@@ -700,11 +951,12 @@ class AppState: ObservableObject {
         }
     }
 
-    /// 找到某首歌所属的 WebDAV 分类配置
-    private func webdavConfig(for song: Song) -> WebDAVConfig? {
-        for cat in categories where cat.source == .webdav {
+    /// 找到某首媒体所属的网络分类配置（WebDAV / SMB）
+    private func webdavConfig(for song: Song) -> RemoteConfig? {
+        for cat in categories {
             if cat.songs.contains(where: { $0.id == song.id }) {
-                return cat.webdav
+                if cat.source == .webdav, let c = cat.webdav { return .webdav(c) }
+                if cat.source == .smb, let c = cat.smb { return .smb(c) }
             }
         }
         return nil
@@ -712,23 +964,42 @@ class AppState: ObservableObject {
 
     func togglePlay() {
         guard currentSong != nil else { return }
-        isPlaying.toggle()
-        if isPlaying {
-            try? AVAudioSession.sharedInstance().setActive(true)
-            player?.play()
+        if currentSong?.isVideo == true, let engine = videoEngine {
+            engine.togglePlay()
+            isPlaying = engine.isPlaying
         } else {
-            player?.pause()
+            isPlaying.toggle()
+            if isPlaying {
+                try? AVAudioSession.sharedInstance().setActive(true)
+                player?.play()
+            } else {
+                player?.pause()
+            }
         }
         updateNowPlayingInfo()
     }
 
-    func stopPlayback() {
+    func stopPlayback(silent: Bool = false) {
         player?.stop()
         player = nil
+        videoEngine?.detach()
+        videoEngine = nil
+        showVideoPlayer = false
         isPlaying = false
         playedSeconds = 0
         progress = 0
-        currentSong = nil
+        if !silent {
+            currentSong = nil
+            updateNowPlayingInfo()
+        }
+    }
+
+    /// 关闭视频播放页但保留当前媒体（返回媒体列表）
+    func closeVideoPlayer() {
+        videoEngine?.detach()
+        videoEngine = nil
+        showVideoPlayer = false
+        isPlaying = false
         updateNowPlayingInfo()
     }
 
@@ -757,6 +1028,9 @@ class AppState: ObservableObject {
         } else if auto {
             // 播放到底，停止
             player?.stop()
+            videoEngine?.detach()
+            videoEngine = nil
+            showVideoPlayer = false
             isPlaying = false
             playedSeconds = 0
             progress = 0
@@ -821,7 +1095,9 @@ class AppState: ObservableObject {
         progress = value
         let dur = durationSeconds > 0 ? durationSeconds : (currentSong?.duration ?? 0)
         playedSeconds = value * dur
-        if let p = player, dur > 0 {
+        if let engine = videoEngine, currentSong?.isVideo == true {
+            engine.seek(to: value * dur)
+        } else if let p = player, dur > 0 {
             p.currentTime = value * dur
         }
         updateNowPlayingInfo()
@@ -829,7 +1105,7 @@ class AppState: ObservableObject {
 
     func setVolume(_ value: Double) {
         volume = min(1, max(0, value))
-        player?.volume = Float(volume)
+        if let engine = videoEngine { engine.setVolume(Float(volume)) }
         save()
     }
 
@@ -838,7 +1114,12 @@ class AppState: ObservableObject {
             .autoconnect()
             .sink { [weak self] _ in
                 guard let self = self, self.isPlaying else { return }
-                if let p = self.player {
+                if let engine = self.videoEngine, self.currentSong?.isVideo == true {
+                    // 视频：从视频引擎读取进度（结束由引擎回调 onFinished 处理）
+                    self.playedSeconds = engine.currentTime
+                    if engine.duration > 0 { self.durationSeconds = engine.duration }
+                    self.progress = engine.duration > 0 ? engine.currentTime / engine.duration : 0
+                } else if let p = self.player {
                     self.playedSeconds = p.currentTime
                     self.durationSeconds = p.duration
                     self.progress = p.duration > 0 ? p.currentTime / p.duration : 0
@@ -884,6 +1165,7 @@ class AppState: ObservableObject {
                 self.remainingSeconds = max(0, remain)
                 if remain <= 0 {
                     self.player?.pause()
+                    if let engine = self.videoEngine, engine.isPlaying { engine.togglePlay() }
                     self.isPlaying = false
                     self.updateNowPlayingInfo()
                     self.autoStop = .disabled
@@ -964,6 +1246,7 @@ class AppState: ObservableObject {
             webdavCacheMap = snap.webdavCacheMap
         }
         // 不再初始化任何虚假分类 / 歌曲
+        SubtitleService.cleanExpired()
         if autoStop.enabled, let date = autoStop.stopDate {
             remainingSeconds = max(0, Int(date.timeIntervalSinceNow))
         } else {

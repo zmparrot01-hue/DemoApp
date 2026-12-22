@@ -1,0 +1,224 @@
+//
+//  VideoPlayerEngine.swift
+//  MusicPlayer
+//
+//  视频播放引擎：Swift 侧包装 FSVideoPlayerAdapter，管理播放状态、字幕与横竖屏
+//
+
+import Foundation
+import SwiftUI
+import UIKit
+
+/// 视频画面方向
+enum VideoOrientation: String {
+    case auto = "auto"        // 跟随视频原始宽高比
+    case portrait = "portrait"
+    case landscape = "landscape"
+}
+
+/// 视频播放引擎（每个视频页一个实例）
+class VideoPlayerEngine: ObservableObject {
+    @Published var isPlaying: Bool = false
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var isPrepared: Bool = false
+    @Published var naturalSize: CGSize = .zero
+    @Published var errorMessage: String = ""
+
+    // 字幕
+    @Published var subtitleCandidates: [SubtitleCandidate] = []
+    @Published var subtitleLoading: Bool = false
+    @Published var subtitleActive: Bool = false
+    @Published var currentSubtitleName: String = ""
+    @Published var subtitleStreams: [FSStreamInfo] = []
+    @Published var selectedSubtitleIndex: Int = -1
+
+    // 方向
+    @Published var orientation: VideoOrientation = .auto
+
+    private var adapter: FSVideoPlayerAdapter?
+    private weak var containerView: UIView?
+    private let content: String
+    let mediaTitle: String
+    private let remoteURL: String?
+    private var subtitleFiles: [URL] = []
+
+    /// 播放结束回调（用于自动下一首）
+    var onFinished: (() -> Void)?
+
+    init(content: String, title: String, remoteURL: String? = nil) {
+        self.content = content
+        self.mediaTitle = title
+        self.remoteURL = remoteURL
+    }
+
+    /// 在渲染视图容器出现后调用，创建并启动播放器
+    func attach(to view: UIView) {
+        guard adapter == nil else { return }
+        self.containerView = view
+        let a = FSVideoPlayerAdapter(content: content, containerView: view)
+        self.adapter = a
+
+        a.onPrepared = { [weak self] in
+            guard let self = self else { return }
+            self.isPrepared = true
+            self.duration = a.duration
+            self.refreshStreams()
+            self.autoMatchSubtitle()
+        }
+        a.onFinish = { [weak self] in
+            guard let self = self else { return }
+            self.isPlaying = false
+            self.onFinished?()
+        }
+        a.onStateChanged = { [weak self] playing in
+            self?.isPlaying = playing
+        }
+        a.onTimeUpdated = { [weak self] cur, dur in
+            guard let self = self else { return }
+            self.currentTime = cur
+            if dur > 0 { self.duration = dur }
+        }
+        a.onNaturalSize = { [weak self] size in
+            guard let self = self else { return }
+            self.naturalSize = size
+        }
+        a.onStreamsChanged = { [weak self] in
+            self?.refreshStreams()
+        }
+        a.onError = { [weak self] msg in
+            guard let self = self else { return }
+            self.errorMessage = msg
+            self.isPlaying = false
+        }
+
+        a.prepareAndPlay()
+    }
+
+    func detach() {
+        adapter?.shutdown()
+        adapter = nil
+    }
+
+    deinit {
+        adapter?.shutdown()
+    }
+
+    // MARK: - 播放控制
+    func togglePlay() {
+        guard let a = adapter else { return }
+        if a.isPlaying() {
+            a.pause()
+        } else {
+            a.play()
+        }
+        isPlaying = a.isPlaying()
+    }
+
+    func seek(to seconds: Double) {
+        guard let a = adapter else { return }
+        a.currentTime = seconds
+        currentTime = seconds
+    }
+
+    func setRate(_ rate: Float) {
+        adapter?.playbackRate = rate
+    }
+
+    func setVolume(_ volume: Float) {
+        adapter?.playbackVolume = volume
+    }
+
+    func setFillScreen(_ fill: Bool) {
+        adapter?.setFillScreen(fill)
+    }
+
+    func setRotation(_ degrees: Int) {
+        adapter?.setRotationDegrees(Int32(degrees))
+    }
+
+    // MARK: - 字幕
+    /// 自动按片名匹配迅雷在线字幕
+    private func autoMatchSubtitle() {
+        let name = mediaTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        subtitleLoading = true
+        SubtitleService.search(name: name) { [weak self] result in
+            guard let self = self else { return }
+            self.subtitleLoading = false
+            switch result {
+            case .success(let list):
+                self.subtitleCandidates = list
+                // 自动挂载匹配度最高的一条，但默认不激活（等用户确认或自动激活）
+                if let best = list.first {
+                    self.activate(candidate: best)
+                }
+            case .failure:
+                self.subtitleCandidates = []
+            }
+        }
+    }
+
+    /// 用户手动重新搜索字幕
+    func searchSubtitle(name: String? = nil) {
+        let query = (name ?? mediaTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        subtitleLoading = true
+        SubtitleService.search(name: query) { [weak self] result in
+            guard let self = self else { return }
+            self.subtitleLoading = false
+            if case .success(let list) = result { self.subtitleCandidates = list }
+        }
+    }
+
+    /// 下载并激活某条在线字幕
+    func activate(candidate: SubtitleCandidate) {
+        subtitleLoading = true
+        SubtitleService.download(candidate: candidate) { [weak self] result in
+            guard let self = self else { return }
+            self.subtitleLoading = false
+            switch result {
+            case .success(let url):
+                let ok = self.adapter?.loadSubtitle(url, activate: true) ?? false
+                if ok {
+                    self.subtitleActive = true
+                    self.currentSubtitleName = candidate.displayName
+                    self.refreshStreams()
+                } else {
+                    self.errorMessage = "字幕挂载失败，请重试"
+                }
+            case .failure(let err):
+                self.errorMessage = "字幕下载失败：\(err.localizedDescription)"
+            }
+        }
+    }
+
+    /// 隐藏在线字幕
+    func hideSubtitle() {
+        adapter?.closeSubtitle()
+        subtitleActive = false
+        currentSubtitleName = ""
+        selectedSubtitleIndex = -1
+        refreshStreams()
+    }
+
+    /// 选择内置/外挂字幕流
+    func selectSubtitleStream(_ index: Int) {
+        adapter?.selectStream(Int32(index))
+        selectedSubtitleIndex = index
+        subtitleActive = true
+        if let s = subtitleStreams.first(where: { $0.index == Int32(index) }) {
+            currentSubtitleName = s.title
+        }
+    }
+
+    private func refreshStreams() {
+        let streams = adapter?.streamsInfo() ?? []
+        subtitleStreams = streams.filter { $0.type == "timedtext" || $0.type == "subtitle" }
+    }
+}
+
+// MARK: - 字幕流信息的可识别包装
+extension FSStreamInfo: Identifiable {
+    public var id: Int { Int(index) }
+}

@@ -19,7 +19,14 @@
 		1B000000000000000000019 /* UploadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B000000000000000000029 /* UploadView.swift */; };
 		1B00000000000000000001B /* LANServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B00000000000000000002C /* LANServer.swift */; };
 		1B00000000000000000001D /* WebDAVService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B00000000000000000002D /* WebDAVService.swift */; };
+		1B000000000000000000101 /* VideoPlayerEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B000000000000000000100 /* VideoPlayerEngine.swift */; };
+		1B000000000000000000103 /* SubtitleService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B000000000000000000102 /* SubtitleService.swift */; };
+		1B000000000000000000105 /* SMBApiService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B000000000000000000104 /* SMBApiService.swift */; };
+		1B000000000000000000107 /* VideoPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B000000000000000000106 /* VideoPlayerView.swift */; };
+		1B000000000000000000109 /* FSVideoPlayerAdapter.m in Sources */ = {isa = PBXBuildFile; fileRef = 1B00000000000000000010E /* FSVideoPlayerAdapter.m */; };
 		1B00000000000000000001A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 1B00000000000000000002B /* Assets.xcassets */; };
+		1B00000000000000000010C /* FSPlayer in Frameworks */ = {isa = PBXBuildFile; productRef = 1B00000000000000000010A /* FSPlayer */; };
+		1B00000000000000000010D /* SMBClient in Frameworks */ = {isa = PBXBuildFile; productRef = 1B00000000000000000010B /* SMBClient */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -36,6 +43,13 @@
 		1B000000000000000000029 /* UploadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadView.swift; sourceTree = "<group>"; };
 		1B00000000000000000002C /* LANServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LANServer.swift; sourceTree = "<group>"; };
 		1B00000000000000000002D /* WebDAVService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebDAVService.swift; sourceTree = "<group>"; };
+		1B000000000000000000100 /* VideoPlayerEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoPlayerEngine.swift; sourceTree = "<group>"; };
+		1B000000000000000000102 /* SubtitleService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubtitleService.swift; sourceTree = "<group>"; };
+		1B000000000000000000104 /* SMBApiService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SMBApiService.swift; sourceTree = "<group>"; };
+		1B000000000000000000106 /* VideoPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoPlayerView.swift; sourceTree = "<group>"; };
+		1B00000000000000000010E /* FSVideoPlayerAdapter.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FSVideoPlayerAdapter.m; sourceTree = "<group>"; };
+		1B00000000000000000010F /* FSVideoPlayerAdapter.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FSVideoPlayerAdapter.h; sourceTree = "<group>"; };
+		1B000000000000000000110 /* VideoPlayerBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VideoPlayerBridge.h; sourceTree = "<group>"; };
 		1B00000000000000000002A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		1B00000000000000000002B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -45,6 +59,8 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				1B00000000000000000010C /* FSPlayer in Frameworks */,
+				1B00000000000000000010D /* SMBClient in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -80,9 +96,16 @@
 				1B000000000000000000027 /* AutoStopView.swift */,
 				1B000000000000000000028 /* CategoriesView.swift */,
 				1B000000000000000000029 /* UploadView.swift */,
-				1B00000000000000000002C /* LANServer.swift */,
-				1B00000000000000000002D /* WebDAVService.swift */,
-				1B00000000000000000002B /* Assets.xcassets */,
+		1B00000000000000000002C /* LANServer.swift */,
+		1B00000000000000000002D /* WebDAVService.swift */,
+		1B000000000000000000100 /* VideoPlayerEngine.swift */,
+		1B000000000000000000102 /* SubtitleService.swift */,
+		1B000000000000000000104 /* SMBApiService.swift */,
+		1B000000000000000000106 /* VideoPlayerView.swift */,
+		1B00000000000000000010E /* FSVideoPlayerAdapter.m */,
+		1B00000000000000000010F /* FSVideoPlayerAdapter.h */,
+		1B000000000000000000110 /* VideoPlayerBridge.h */,
+		1B00000000000000000002B /* Assets.xcassets */,
 				1B00000000000000000002A /* Info.plist */,
 			);
 			path = MusicPlayer;
@@ -102,6 +125,10 @@
 			buildRules = (
 			);
 			dependencies = (
+			);
+			packageProductDependencies = (
+				1B00000000000000000010A /* FSPlayer */,
+				1B00000000000000000010B /* SMBClient */,
 			);
 			name = MusicPlayer;
 			productName = MusicPlayer;
@@ -130,6 +157,10 @@
 			knownRegions = (
 				en,
 				Base,
+			);
+			packageReferences = (
+				1B000000000000000000108 /* XCRemoteSwiftPackageReference "fsplayer-spm" */,
+				1B000000000000000000109 /* XCRemoteSwiftPackageReference "SMBClient" */,
 			);
 			mainGroup = 1B000000000000000000003;
 			productRefGroup = 1B000000000000000000005 /* Products */;
@@ -169,6 +200,11 @@
 				1B000000000000000000019 /* UploadView.swift in Sources */,
 				1B00000000000000000001B /* LANServer.swift in Sources */,
 				1B00000000000000000001D /* WebDAVService.swift in Sources */,
+				1B000000000000000000101 /* VideoPlayerEngine.swift in Sources */,
+				1B000000000000000000103 /* SubtitleService.swift in Sources */,
+				1B000000000000000000105 /* SMBApiService.swift in Sources */,
+				1B000000000000000000107 /* VideoPlayerView.swift in Sources */,
+				1B000000000000000000109 /* FSVideoPlayerAdapter.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -243,6 +279,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.musicplayer;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = MusicPlayer/VideoPlayerBridge.h;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -266,6 +303,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.example.musicplayer;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = MusicPlayer/VideoPlayerBridge.h;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -293,6 +331,36 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+/* Begin XCRemoteSwiftPackageReference section */
+		1B000000000000000000108 /* XCRemoteSwiftPackageReference "fsplayer-spm" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/debugly/fsplayer-spm.git";
+			requirement = {
+				kind = exactVersion;
+				version = 1.2.0-beta-1;
+			};
+		};
+		1B000000000000000000109 /* XCRemoteSwiftPackageReference "SMBClient" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/kishikawakatsumi/SMBClient.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 0.1.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+/* Begin XCSwiftPackageProductDependency section */
+		1B00000000000000000010A /* FSPlayer */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 1B000000000000000000108 /* XCRemoteSwiftPackageReference "fsplayer-spm" */;
+			productName = FSPlayer;
+		};
+		1B00000000000000000010B /* SMBClient */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 1B000000000000000000109 /* XCRemoteSwiftPackageReference "SMBClient" */;
+			productName = SMBClient;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 1B000000000000000000001 /* Project object */;
 }
