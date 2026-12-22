@@ -653,33 +653,18 @@ struct CategorySongsView: View {
         }
         .onAppear {
             if isRemote { state.reloadWebDAVCategory(categoryId) }
-            scheduleThumbnailBatch()
         }
-        // 目录/排序/文件列表变化：中断上一目录在途任务，按新列表顺序重建缩略图
-        .onChange(of: thumbnailBatchKey) { _ in scheduleThumbnailBatch() }
+        // 切换目录：中断上一目录在途生成任务；新目录可见 cell 的 onAppear 会按需重新请求
+        .onChange(of: thumbnailBatchKey) { _ in
+            ThumbnailStore.shared.cancelCurrentDirectory()
+        }
         .sheet(isPresented: $showSettings) { settingsSheet }
     }
 
-    /// 当前目录 + 排序 + 文件列表的唯一标识，用于感知切换目录
+    /// 目录标识（本地/网络路径 + 排序），用于感知切换目录并中止旧任务
     private var thumbnailBatchKey: String {
         let path = isRemote ? state.webdavPathText(categoryId) : "local"
-        let ids = sortedSongs.map { $0.id.uuidString }.joined(separator: ",")
-        return "\(path)|\(sortMode)|\(ids)"
-    }
-
-    /// 中断旧批次并按当前列表顺序批量调度：10 线程并发，已缓存文件跳过不重复生成
-    private func scheduleThumbnailBatch() {
-        guard viewMode == 1 else { return }
-        let store = ThumbnailStore.shared
-        store.beginNewDirectory()
-        let items: [(key: String, source: (url: URL, headers: [String: String]))] = sortedSongs.compactMap { song in
-            guard song.isVideo else { return nil }
-            guard let source = state.thumbnailSource(for: song) else { return nil }
-            let key = ThumbnailStore.cacheKey(for: song)
-            guard store.image(for: key) == nil else { return nil }  // 已缓存跳过
-            return (key, source)
-        }
-        store.enqueueOrdered(items)
+        return "\(path)|\(sortMode)"
     }
 
     // MARK: - 列表显示设置弹窗（深色卡片，避免系统 List 在浅色模式白底白字）
@@ -903,20 +888,23 @@ private enum GridMetrics {
     static var imageHeight: CGFloat { cardWidth * 9 / 16 }
 }
 
-// MARK: - 视频缩略图共享缓存（内存 + 磁盘，按文件名匹配，生成后实时缓存）
-final class ThumbnailStore: ObservableObject {
+// MARK: - 视频缩略图：可视区按需生成 + 内存缓存 + 细粒度刷新（同类 APP 的快速方案）
+final class ThumbnailStore {
     static let shared = ThumbnailStore()
-    @Published var version: Int = 0
-    private var cache: [String: UIImage] = [:]
-    /// key -> 所属批次令牌；切换目录时递增令牌，旧批次结果一律作废
+
+    /// 内存缓存（主线程只读，零磁盘 IO；body 里用它）
+    private var memory: [String: UIImage] = [:]
+    /// key -> 批次令牌；切换目录时递增令牌作废旧任务
     private var inFlight: [String: Int] = [:]
+    /// per-key 回调：生成完成只刷新对应的 cell，不做全局刷新
+    private var listeners: [String: [(UIImage?) -> Void]] = [:]
     private var session: Int = 0
     private let lock = NSLock()
-    /// 至少 10 路并行生成网络/本地视频缩略图
+    /// 10 路并发（配合按需生成，同时最多只有屏幕可见的十余张）
     private let queue = DispatchQueue(label: "thumb.gen", qos: .userInitiated, attributes: .concurrent)
     private let concurrency = DispatchSemaphore(value: 10)
 
-    /// 统一缓存 key：以文件名为准（不含路径），同名文件复用、改名自动失效重生成
+    /// 统一缓存 key：以文件名为准（不含路径），同名复用、改名失效重生成
     static func cacheKey(for song: Song) -> String {
         let name: String
         if let f = song.fileName { name = (f as NSString).lastPathComponent }
@@ -925,10 +913,10 @@ final class ThumbnailStore: ObservableObject {
         return name.utf8.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// 卡片缩略图像素尺寸：网格卡片 16:9，按 @2x 约 360×203，避免生成过大图导致显示异常/内存浪费
-    private static let thumbPixelSize = CGSize(width: 360, height: 203)
+    /// 卡片缩略图像素尺寸（16:9，@2x 约 320×180，够清晰且解码快）
+    private static let thumbPixelSize = CGSize(width: 320, height: 180)
 
-    /// 缩略图磁盘缓存目录（App 缓存目录，下次进入相同文件夹直接命中，不重复生成）
+    /// 缩略图磁盘缓存目录（App 缓存目录，下次进入相同文件夹直接命中）
     static let thumbnailDir: URL = {
         let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("video_thumbnails", isDirectory: true)
@@ -940,144 +928,164 @@ final class ThumbnailStore: ObservableObject {
         Self.thumbnailDir.appendingPathComponent(key + ".jpg")
     }
 
-    func image(for key: String) -> UIImage? {
+    /// 只查内存缓存（微秒级、无磁盘 IO，可在 body 主线程安全调用）
+    func memoryImage(for key: String) -> UIImage? {
         lock.lock(); defer { lock.unlock() }
-        if let m = cache[key] { return m }
-        if let data = try? Data(contentsOf: fileURL(for: key)), let img = UIImage(data: data) {
-            cache[key] = img
-            return img
-        }
-        return nil
+        return memory[key]
     }
 
-    /// 切换目录：递增批次令牌，作废旧目录在途任务；随后按当前列表顺序重新调度（已缓存的自动跳过）
-    func beginNewDirectory() {
+    /// 切换/离开目录：递增令牌作废旧任务并通知等待者，切回后可见 cell 会重新请求（按需重建）
+    func cancelCurrentDirectory() {
         lock.lock()
         session += 1
         inFlight.removeAll()
+        let pending = listeners
+        listeners.removeAll()
         lock.unlock()
+        DispatchQueue.main.async { pending.values.flatMap { $0 }.forEach { $0(nil) } }
     }
 
-    /// 按列表顺序批量调度缩略图生成：并发 10 路，但入队顺序 = 用户看到的列表顺序
-    func enqueueOrdered(_ items: [(key: String, source: (url: URL, headers: [String: String]))]) {
+    /// 请求缩略图（可视区 cell 的 onAppear 调用）
+    /// - 内存命中：同步回调，立即显示
+    /// - 否则后台读磁盘缓存 / 生成首帧，完成后只回调该 cell
+    @discardableResult
+    func request(key: String,
+                 source: (url: URL, headers: [String: String])?,
+                 completion: @escaping (UIImage?) -> Void) -> UIImage? {
         lock.lock()
-        let token = session
-        lock.unlock()
-        for item in items {
-            generate(key: item.key, source: item.source, token: token)
+        if let img = memory[key] {
+            lock.unlock()
+            completion(img)
+            return img
         }
-    }
-
-    private func generate(key: String,
-                          source: (url: URL, headers: [String: String]),
-                          token: Int) {
-        // 内存/磁盘已有缓存则直接跳过（下次进入同一文件夹不会重复生成）
-        if image(for: key) != nil { return }
-        lock.lock()
-        if inFlight[key] != nil { lock.unlock(); return }
+        if inFlight[key] != nil {              // 已在生成：只登记监听，不重复起任务
+            listeners[key, default: []].append(completion)
+            lock.unlock()
+            return nil
+        }
+        let token = session
         inFlight[key] = token
+        listeners[key] = [completion]
         lock.unlock()
 
         queue.async {
             self.concurrency.wait()
             defer { self.concurrency.signal() }
 
-            // 批次校验：切换目录后旧任务直接丢弃，不写缓存、不刷新 UI
+            // 批次校验：切目录后旧任务直接丢弃
             self.lock.lock()
             let valid = (self.inFlight[key] == token && token == self.session)
             self.lock.unlock()
             guard valid else {
-                // 仅当仍属于本批次时才清理，避免误清新批次的同 key 标记
-                self.lock.lock()
-                if self.inFlight[key] == token { self.inFlight[key] = nil }
-                self.lock.unlock()
+                self.finish(key: key, token: token, image: nil)
                 return
             }
 
-            // 二次检查：等待期间其它任务可能已生成
-            if self.image(for: key) != nil {
-                self.lock.lock()
-                if self.inFlight[key] == token { self.inFlight[key] = nil }
-                self.lock.unlock()
-                return
-            }
-
-            let options: [String: Any] = source.headers.isEmpty
-                ? [:]
-                : ["AVURLAssetHTTPHeaderFieldsKey": source.headers]
-            let asset = AVURLAsset(url: source.url, options: options)
-            let gen = AVAssetImageGenerator(asset: asset)
-            gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = Self.thumbPixelSize
-            // 关键帧容错：允许较大时间容差，避免精确解码导致网络视频生成极慢
-            gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
-            gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
-
-            // 取「精彩部分」：优先取时长约 12% 处（避开片头黑帧），失败则 1s / 0s
-            var times: [CMTime] = []
-            let dur = asset.duration
-            if dur.isValid, dur.seconds > 3 {
-                let t = min(max(dur.seconds * 0.12, 1), 30)
-                times.append(CMTime(seconds: t, preferredTimescale: 600))
-            }
-            times.append(contentsOf: [CMTime(seconds: 1, preferredTimescale: 600), CMTime.zero])
-
-            var img: UIImage?
-            for t in times {
-                if let cg = try? gen.copyCGImage(at: t, actualTime: nil) {
-                    img = UIImage(cgImage: cg)
-                    break
+            var result: UIImage?
+            // 1) 磁盘缓存：后台读，绝不阻塞主线程
+            if let data = try? Data(contentsOf: self.fileURL(for: key)),
+               let img = UIImage(data: data) {
+                result = img
+            } else if let source = source {
+                // 2) 生成首帧
+                result = self.makeThumbnail(source: source)
+                if let result = result, let data = result.jpegData(compressionQuality: 0.8) {
+                    try? data.write(to: self.fileURL(for: key))
                 }
             }
-            let result = img
-            if let result = result, let data = result.jpegData(compressionQuality: 0.8) {
-                try? data.write(to: self.fileURL(for: key))
-            }
-            DispatchQueue.main.async {
-                self.lock.lock()
-                if self.inFlight[key] == token { self.inFlight[key] = nil }
-                if let result = result, token == self.session { self.cache[key] = result }
-                let stillValid = (token == self.session)
-                self.lock.unlock()
-                if result != nil && stillValid { self.version += 1 }
-            }
+            self.finish(key: key, token: token, image: result)
+        }
+        return nil
+    }
+
+    /// 生成完成：主线程写入内存 + 只回调该 key 的监听者（细粒度刷新）
+    private func finish(key: String, token: Int, image: UIImage?) {
+        DispatchQueue.main.async {
+            self.lock.lock()
+            if self.inFlight[key] == token { self.inFlight[key] = nil }
+            let callbacks = self.listeners.removeValue(forKey: key) ?? []
+            if let image = image, token == self.session { self.memory[key] = image }
+            self.lock.unlock()
+            callbacks.forEach { $0(image) }
         }
     }
 
-    /// cell 兜底：单张生成（使用当前批次令牌；批量调度已覆盖时会自动跳过）
-    func ensureGenerated(key: String, source: (url: URL, headers: [String: String])) {
-        if image(for: key) != nil { return }
-        lock.lock()
-        let token = session
-        lock.unlock()
-        generate(key: key, source: source, token: token)
+    /// 取首帧：本地文件直接生成；网络文件先 Range 预取头部（含 moov + 首帧关键帧），
+    /// 从本地临时文件取帧，避免 AVFoundation 对 HTTP 反复 range 探测导致的数秒延迟。
+    private func makeThumbnail(source: (url: URL, headers: [String: String])) -> UIImage? {
+        if source.url.isFileURL {
+            return firstFrame(from: source.url, headers: [:])
+        }
+        // WebDAV：只下载文件头部 3MB（首帧关键帧通常在此），失败则回退原 URL
+        var request = URLRequest(url: source.url)
+        request.setValue("bytes=0-3145727", forHTTPHeaderField: "Range")
+        for (k, v) in source.headers { request.setValue(v, forHTTPHeaderField: k) }
+        let sem = DispatchSemaphore(value: 0)
+        var head: Data?
+        URLSession.shared.dataTask(with: request) { data, resp, _ in
+            if let http = resp as? HTTPURLResponse, http.statusCode == 206, let data = data {
+                head = data
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 4)
+        if let data = head, !data.isEmpty {
+            let tmp = Self.thumbnailDir.appendingPathComponent("head_\(UUID().uuidString).mp4")
+            if (try? data.write(to: tmp)) != nil {
+                let img = firstFrame(from: tmp, headers: [:])
+                try? FileManager.default.removeItem(at: tmp)
+                if let img = img { return img }
+            }
+        }
+        // 回退：服务器不支持 Range 时走原路径
+        return firstFrame(from: source.url, headers: source.headers)
+    }
+
+    /// 从给定 URL 取首帧（0s / 0.5s，文件头关键帧，最快）
+    private func firstFrame(from url: URL, headers: [String: String]) -> UIImage? {
+        let options: [String: Any] = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+        let asset = AVURLAsset(url: url, options: options)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = Self.thumbPixelSize
+        gen.requestedTimeToleranceBefore = CMTime.indefinite   // 允许用最近关键帧，最快
+        gen.requestedTimeToleranceAfter = CMTime.indefinite
+        for t in [CMTime(seconds: 0.5, preferredTimescale: 600), CMTime.zero] {
+            if let cg = try? gen.copyCGImage(at: t, actualTime: nil) {
+                return UIImage(cgImage: cg)
+            }
+        }
+        return nil
     }
 
     /// 清空全部缩略图（内存 + 磁盘）
     func clearAll() {
         lock.lock()
         session += 1
-        cache.removeAll()
+        memory.removeAll()
         inFlight.removeAll()
+        let pending = listeners
+        listeners.removeAll()
         lock.unlock()
+        DispatchQueue.main.async { pending.values.flatMap { $0 }.forEach { $0(nil) } }
         if let files = try? FileManager.default.contentsOfDirectory(at: Self.thumbnailDir, includingPropertiesForKeys: nil) {
             for f in files { try? FileManager.default.removeItem(at: f) }
         }
-        DispatchQueue.main.async { self.version += 1 }
     }
 }
 
-// MARK: - 视频缩略图（按文件名匹配缓存，取视频精彩部分高清帧）
+// MARK: - 视频缩略图（可视区懒加载：body 只查内存零磁盘 IO，生成完成只刷新本 cell）
 private struct VideoThumbnail: View {
     @EnvironmentObject var state: AppState
-    @ObservedObject private var store = ThumbnailStore.shared
     let song: Song
+    /// 每个 cell 独立状态：生成完成只更新自己，不触发全列表刷新（滑动不卡的关键）
+    @State private var image: UIImage?
 
     private var cacheKey: String { ThumbnailStore.cacheKey(for: song) }
 
     var body: some View {
         ZStack {
-            if let img = store.image(for: cacheKey) {
+            if let img = image ?? ThumbnailStore.shared.memoryImage(for: cacheKey) {
                 Image(uiImage: img)
                     .resizable().scaledToFill()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1090,13 +1098,20 @@ private struct VideoThumbnail: View {
         }
         // 尺寸完全交给父容器（网格 gridMediaArea / 列表 44×44），保证本地与网络、列表与网格一致
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { generate() }
+        .onAppear { request() }
+        // cell 复用：song 变化（key 不同）时清空旧图并重新请求，避免错位显示
+        .onChange(of: cacheKey) { _ in
+            image = nil
+            request()
+        }
     }
 
-    private func generate() {
-        guard store.image(for: cacheKey) == nil,
-              let source = state.thumbnailSource(for: song) else { return }
-        store.ensureGenerated(key: cacheKey, source: source)
+    /// 可见时才请求（LazyVGrid 只对进入屏幕的 cell 调 onAppear）→ 同类 APP 的实时按需生成
+    private func request() {
+        let source = state.thumbnailSource(for: song)
+        ThumbnailStore.shared.request(key: cacheKey, source: source) { img in
+            self.image = img
+        }
     }
 }
 
