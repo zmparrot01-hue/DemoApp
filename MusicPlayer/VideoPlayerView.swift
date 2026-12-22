@@ -252,8 +252,8 @@ struct VideoPlayerView: View {
 
     private func close() {
         hideTimer?.invalidate()
-        state.closeVideoPlayer()
-        dismiss()
+        // 返回来源媒体列表（内部会关闭全屏、释放引擎、切回媒体分类并打开列表）
+        state.backToSourceList()
     }
 }
 

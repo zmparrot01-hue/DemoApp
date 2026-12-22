@@ -37,6 +37,10 @@ class AppState: ObservableObject {
     @Published var showCategoryPickerForImport = false
     @Published var toastMessage: String = ""
     @Published var selectedTab: Int = 0
+    /// 当前打开的媒体列表分类（由媒体分类页的 sheet 使用）
+    @Published var enteredCategoryId: UUID? = nil
+    /// 播放来源分类：从哪个分类的媒体列表点了播放，返回时回到该列表
+    @Published var playbackSourceCategoryId: UUID? = nil
 
     // WebDAV / SMB 网络资源库
     @Published var webdavLoadingCategoryId: UUID? = nil
@@ -529,29 +533,33 @@ class AppState: ObservableObject {
                 case .success(let items):
                     guard let idx = self.categories.firstIndex(where: { $0.id == id }) else { return }
                     self.webdavFolderItems[id] = items
-                    let audioItems = items.filter { !$0.isDirectory }
+                    let mediaItems = items.filter { !$0.isDirectory && Song.isMediaFile($0.name) }
                     // 用远端 URL 作为唯一标识，避免重复加载
                     let existing = Set(self.categories[idx].songs.compactMap { $0.remoteURL })
                     var newSongs: [Song] = []
-                    for item in audioItems {
+                    for item in mediaItems {
                         let urlString = WebDAVService.remoteURLString(for: item, config: config)
                         if existing.contains(urlString) { continue }
                         let name = (item.name as NSString).deletingPathExtension
+                        let isVideo = Song.isVideoFile(item.name)
                         let song = Song(
                             title: name,
                             artist: "WebDAV",
                             album: cat.name,
                             duration: 0,
-                            quality: "WebDAV · 网络音频",
-                            remoteURL: urlString
+                            quality: isVideo ? "WebDAV · 网络视频" : "WebDAV · 网络音频",
+                            remoteURL: urlString,
+                            isVideo: isVideo,
+                            sourceType: "webdav"
                         )
                         newSongs.append(song)
                     }
                     self.categories[idx].songs = newSongs
                     self.save()
-                    let folderCount = items.count - audioItems.count
-                    self.webdavMessages[id] = "连接成功 · \(newSongs.count) 首音频 / \(folderCount) 个文件夹"
-                    self.toastMessage = "已加载 \(newSongs.count) 首网络音频"
+                    let folderCount = items.count - (items.filter { !$0.isDirectory }).count
+                    let videoCount = newSongs.filter { $0.isVideo }.count
+                    self.webdavMessages[id] = "连接成功 · \(newSongs.count) 个媒体（含 \(videoCount) 视频）/ \(folderCount) 个文件夹"
+                    self.toastMessage = "已加载 \(newSongs.count) 个网络媒体"
                 }
             }
         }
@@ -806,6 +814,21 @@ class AppState: ObservableObject {
     }
 
     // MARK: - 播放
+    /// 从媒体列表点播：记录来源分类，并自动跳转到对应播放界面
+    func playFromList(_ song: Song, categoryId: UUID) {
+        playbackSourceCategoryId = categoryId
+        // 统一关闭媒体列表 sheet，避免 sheet 与全屏播放页同时呈现产生冲突；
+        // 返回时再按来源分类重新打开列表。
+        enteredCategoryId = nil
+        if !song.isVideo {
+            // 音频：跳转到「正在播放」页
+            selectedTab = 0
+        }
+        // 视频：showVideoPlayer 由 playVideo → startVideoEngine 在引擎就绪后设置，
+        // 避免远程视频下载期间出现空白播放页。
+        play(song)
+    }
+
     func play(_ song: Song) {
         // 切换媒体时先停掉上一条
         stopPlayback(silent: true)
@@ -822,6 +845,22 @@ class AppState: ObservableObject {
             return
         }
         playAudio(song)
+    }
+
+    /// 从播放界面返回来源媒体列表（音频播放页 / 视频全屏页通用）
+    func backToSourceList() {
+        // 视频全屏页需要关闭并释放引擎；音频页已在「正在播放」tab
+        let wasVideo = currentSong?.isVideo == true
+        if wasVideo {
+            closeVideoPlayer()
+        }
+        // 切到媒体分类 tab；稍后再打开来源分类列表 sheet，
+        // 避免与全屏播放页 dismiss / tab 切换在同一帧冲突
+        selectedTab = 2
+        guard let cid = playbackSourceCategoryId else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (wasVideo ? 0.35 : 0.05)) {
+            self.enteredCategoryId = cid
+        }
     }
 
     /// 音频播放（本地 / WebDAV / SMB 下载后）

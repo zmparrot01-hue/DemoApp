@@ -40,8 +40,16 @@ struct NowPlayingView: View {
                         .padding(.horizontal, 20)
                     }
 
-                    // 顶部标题（不再显示本地扬声器标识）
-                    HStack {
+                    // 顶部：返回按钮 + 标题
+                    HStack(spacing: 12) {
+                        Button { state.backToSourceList() } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                                .background(Theme.card)
+                                .clipShape(Circle())
+                        }
                         HStack(spacing: 10) {
                             Image(systemName: "music.note")
                                 .font(.title2)

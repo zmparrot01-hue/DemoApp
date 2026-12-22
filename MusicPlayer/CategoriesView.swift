@@ -10,13 +10,12 @@ import SwiftUI
 struct CategoriesView: View {
     @EnvironmentObject var state: AppState
     @State private var showNewCategory = false
-    @State private var enteredCategoryId: UUID? = nil
     @State private var editingCategory: Category? = nil
 
     private var enteredBinding: Binding<Bool> {
         Binding(
-            get: { enteredCategoryId != nil },
-            set: { if !$0 { enteredCategoryId = nil } }
+            get: { state.enteredCategoryId != nil },
+            set: { if !$0 { state.enteredCategoryId = nil } }
         )
     }
 
@@ -80,7 +79,7 @@ struct CategoriesView: View {
                                 isCurrent: state.currentCategoryId == cat.id,
                                 isLoading: state.webdavLoadingCategoryId == cat.id,
                                 status: (cat.source == .webdav || cat.source == .smb) ? state.webdavMessages[cat.id] : nil,
-                                onTap: { enteredCategoryId = cat.id },
+                                onTap: { state.enteredCategoryId = cat.id },
                                 onEdit: { editingCategory = cat },
                                 onReload: {
                                     if cat.source == .webdav || cat.source == .smb { state.reloadWebDAVCategory(cat.id) }
@@ -120,7 +119,7 @@ struct CategoriesView: View {
                 .environmentObject(state)
         }
         .sheet(isPresented: enteredBinding) {
-            CategorySongsView(categoryId: enteredCategoryId ?? UUID())
+            CategorySongsView(categoryId: state.enteredCategoryId ?? UUID())
                 .environmentObject(state)
         }
     }
@@ -647,7 +646,7 @@ struct CategorySongsView: View {
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 if editing { toggleSelect(song.id) }
-                                else { state.play(song) }
+                                else { state.playFromList(song, categoryId: categoryId) }
                             }
                         }
                         if songs.isEmpty && folders.isEmpty && !isLoading {
