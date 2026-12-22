@@ -35,8 +35,12 @@ class VideoPlayerEngine: ObservableObject {
     @Published var subtitleLoading: Bool = false
     @Published var subtitleActive: Bool = false
     @Published var currentSubtitleName: String = ""
+    /// 当前激活字幕的唯一 ID（用 UUID 判定勾选，避免同名 displayName 导致多条同时勾选）
+    @Published var activeSubtitleID: UUID? = nil
     @Published var subtitleStreams: [FSStreamInfo] = []
     @Published var selectedSubtitleIndex: Int = -1
+    /// 在线字幕请求序号：快速连点时只让最后一次生效，避免多个下载回调并发挂载导致勾选多条
+    private var subtitleRequestToken: Int = 0
 
     // 方向
     @Published var orientation: VideoOrientation = .auto
@@ -81,7 +85,8 @@ class VideoPlayerEngine: ObservableObject {
             self.isPrepared = true
             self.duration = a.duration
             self.refreshStreams()
-            if !self.isAudio { self.autoMatchSubtitle() }
+            // 在线字幕默认不启用：仅预搜索候选列表，用户手动点选后才激活显示
+            if !self.isAudio { self.prepareSubtitleCandidates() }
         }
         a.onFinish = { [weak self] in
             guard let self = self else { return }
@@ -204,8 +209,8 @@ class VideoPlayerEngine: ObservableObject {
     }
 
     // MARK: - 字幕
-    /// 自动按片名匹配迅雷在线字幕
-    private func autoMatchSubtitle() {
+    /// 按片名预搜索迅雷在线字幕，只列出候选供用户手动选择，默认不激活任何字幕
+    private func prepareSubtitleCandidates() {
         let name = mediaTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
         subtitleLoading = true
@@ -215,10 +220,6 @@ class VideoPlayerEngine: ObservableObject {
             switch result {
             case .success(let list):
                 self.subtitleCandidates = list
-                // 自动挂载匹配度最高的一条，但默认不激活（等用户确认或自动激活）
-                if let best = list.first {
-                    self.activate(candidate: best)
-                }
             case .failure:
                 self.subtitleCandidates = []
             }
@@ -237,22 +238,34 @@ class VideoPlayerEngine: ObservableObject {
         }
     }
 
-    /// 下载并激活某条在线字幕（单选：切换时先关闭已挂载的字幕，避免多条叠加显示）
+    /// 下载并激活某条在线字幕（严格单选：先关闭旧轨再挂载新轨；快速连点只认最后一次）
     func activate(candidate: SubtitleCandidate) {
         // 若点选的正是当前字幕，忽略，避免重复挂载
-        if subtitleActive && currentSubtitleName == candidate.displayName { return }
+        if subtitleActive && activeSubtitleID == candidate.id { return }
+        // 递增请求序号：使之前所有在途下载回调作废，只保留最后一次点击
+        subtitleRequestToken += 1
+        let token = subtitleRequestToken
+        // 立即关闭旧字幕，界面上不再显示旧字幕的勾选状态
+        adapter?.closeSubtitle()
+        subtitleActive = false
+        currentSubtitleName = ""
+        activeSubtitleID = nil
+        selectedSubtitleIndex = -1
         subtitleLoading = true
         SubtitleService.download(candidate: candidate) { [weak self] result in
             guard let self = self else { return }
+            // 过期请求（用户又点了别的/隐藏了字幕）直接丢弃，杜绝多条叠加
+            guard self.subtitleRequestToken == token else { return }
             self.subtitleLoading = false
             switch result {
             case .success(let url):
-                // 单选关键：先关闭当前字幕轨，再挂载新字幕
+                // 单选关键：再次关闭当前字幕轨，再挂载新字幕
                 self.adapter?.closeSubtitle()
                 let ok = self.adapter?.loadSubtitle(url, activate: true) ?? false
                 if ok {
                     self.subtitleActive = true
                     self.currentSubtitleName = candidate.displayName
+                    self.activeSubtitleID = candidate.id
                     self.refreshStreams()
                 } else {
                     self.errorMessage = "字幕挂载失败，请重试"
@@ -265,17 +278,22 @@ class VideoPlayerEngine: ObservableObject {
 
     /// 隐藏在线字幕
     func hideSubtitle() {
+        subtitleRequestToken += 1   // 作废在途下载，避免隐藏后又被回调激活
         adapter?.closeSubtitle()
         subtitleActive = false
         currentSubtitleName = ""
+        activeSubtitleID = nil
         selectedSubtitleIndex = -1
+        subtitleLoading = false
         refreshStreams()
     }
 
     /// 选择内置/外挂字幕流
     func selectSubtitleStream(_ index: Int) {
+        subtitleRequestToken += 1   // 切换字幕流时作废在途在线字幕下载
         adapter?.selectStream(Int32(index))
         selectedSubtitleIndex = index
+        activeSubtitleID = nil
         subtitleActive = true
         if let s = subtitleStreams.first(where: { $0.index == Int32(index) }) {
             currentSubtitleName = s.title

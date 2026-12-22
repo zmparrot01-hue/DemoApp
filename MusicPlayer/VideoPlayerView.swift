@@ -362,7 +362,7 @@ struct VideoPlayerView: View {
                     ForEach(engine.subtitleCandidates) { item in
                         Button { engine.activate(candidate: item) } label: {
                             HStack(spacing: 8) {
-                                Image(systemName: engine.currentSubtitleName == item.displayName ? "checkmark.circle.fill" : "circle")
+                                Image(systemName: engine.activeSubtitleID == item.id ? "checkmark.circle.fill" : "circle")
                                     .foregroundStyle(Theme.accent)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.name).font(.caption.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
