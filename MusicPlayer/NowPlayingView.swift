@@ -17,28 +17,8 @@ struct NowPlayingView: View {
             ZStack {
                 Theme.bg.ignoresSafeArea()
                 VStack(spacing: 10) {
-                    // 视频播放中：显示提示与返回全屏按钮
-                    if state.currentSong?.isVideo == true {
-                        VStack(spacing: 12) {
-                            Image(systemName: "video.fill")
-                                .font(.system(size: 44))
-                                .foregroundStyle(Theme.accent)
-                            Text("视频正在播放").font(.title3.bold()).foregroundStyle(.white)
-                            Text(state.currentSong?.title ?? "").font(.subheadline).foregroundStyle(Theme.sub)
-                            Button {
-                                state.openVideoPlayerFromNowPlaying()
-                            } label: {
-                                Label("打开视频播放", systemImage: "rectangle.fill.on.rectangle.fill")
-                                    .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                                    .padding(.horizontal, 20).padding(.vertical, 10)
-                                    .background(Theme.gradient()).clipShape(Capsule())
-                            }
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 260)
-                        .background(Theme.card)
-                        .clipShape(RoundedRectangle(cornerRadius: 18))
-                        .padding(.horizontal, 20)
-                    }
+                    // 音频界面专注音频：不再显示"视频正在播放"窗口。
+                    // 视频关闭后由 AppState.closeVideoPlayer 真实停止并清空当前媒体。
 
                     // 顶部：返回按钮 + 标题
                     HStack(spacing: 12) {

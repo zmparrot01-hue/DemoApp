@@ -642,50 +642,31 @@ struct CategorySongsView: View {
         .sheet(isPresented: $showSettings) { settingsSheet }
     }
 
-    // MARK: - 列表显示设置弹窗（图2）
+    // MARK: - 列表显示设置弹窗（深色卡片，避免系统 List 在浅色模式白底白字）
     private var settingsSheet: some View {
         NavigationStack {
             ZStack {
                 Theme.bg.ignoresSafeArea()
-                List {
-                    Section("显示方式") {
-                        Button { viewMode = 0 } label: {
-                            HStack {
-                                Label("列表", systemImage: "list.bullet").foregroundStyle(.white)
-                                Spacer()
-                                if viewMode == 0 { Image(systemName: "checkmark").foregroundStyle(Theme.accent) }
-                            }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("显示方式").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.sub)
+                            settingOption(icon: "list.bullet", title: "列表", selected: viewMode == 0) { viewMode = 0 }
+                            settingOption(icon: "square.grid.2x2", title: "网格（2 列）", selected: viewMode == 1) { viewMode = 1 }
                         }
-                        Button { viewMode = 1 } label: {
-                            HStack {
-                                Label("网格（2 列）", systemImage: "square.grid.2x2").foregroundStyle(.white)
-                                Spacer()
-                                if viewMode == 1 { Image(systemName: "checkmark").foregroundStyle(Theme.accent) }
-                            }
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("排列").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.sub)
+                            settingOption(icon: "textformat.abc", title: "名称", selected: sortMode == 0) { sortMode = 0 }
+                            settingOption(icon: "arrow.down", title: "日期（最新在前）", selected: sortMode == 1) { sortMode = 1 }
                         }
                     }
-                    Section("排列") {
-                        Button { sortMode = 0 } label: {
-                            HStack {
-                                Label("名称", systemImage: "textformat.abc").foregroundStyle(.white)
-                                Spacer()
-                                if sortMode == 0 { Image(systemName: "checkmark").foregroundStyle(Theme.accent) }
-                            }
-                        }
-                        Button { sortMode = 1 } label: {
-                            HStack {
-                                Label("日期（最新在前）", systemImage: "arrow.down").foregroundStyle(.white)
-                                Spacer()
-                                if sortMode == 1 { Image(systemName: "checkmark").foregroundStyle(Theme.accent) }
-                            }
-                        }
-                    }
+                    .padding(16)
                 }
-                .listStyle(.insetGrouped)
-                .scrollContentBackground(.hidden)
             }
             .navigationTitle("显示设置")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(Theme.bg, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { showSettings = false }.foregroundStyle(Theme.accent)
@@ -693,6 +674,30 @@ struct CategorySongsView: View {
             }
         }
         .presentationDetents([.medium])
+        .environment(\.colorScheme, .dark)
+    }
+
+    /// 深色背景 + 浅色字的设置项，与弹出菜单风格一致
+    private func settingOption(icon: String, title: String, selected: Bool,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon).foregroundStyle(Theme.accent).frame(width: 24)
+                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.accent)
+                }
+            }
+            .padding(14)
+            .background(selected ? Theme.accent.opacity(0.16) : Theme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(selected ? Theme.accent.opacity(0.5) : .clear, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - 列表行
@@ -842,56 +847,98 @@ struct CategorySongsView: View {
     }
 }
 
-// MARK: - 视频缩略图（自动生成首帧；本地用本地文件，网络尝试缓存/远端）
+// MARK: - 视频缩略图共享缓存（内存 + 磁盘），滚动复用 cell 时不会丢失
+private final class VideoThumbnailStore: ObservableObject {
+    static let shared = VideoThumbnailStore()
+    @Published var version: Int = 0
+    private var cache: [String: UIImage] = [:]
+    private var inFlight: Set<String> = []
+    private let diskDir: URL = {
+        let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("video_thumbnails", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
+
+    func image(for key: String) -> UIImage? {
+        if let m = cache[key] { return m }
+        if let data = try? Data(contentsOf: diskDir.appendingPathComponent(key + ".jpg")),
+           let img = UIImage(data: data) {
+            cache[key] = img
+            return img
+        }
+        return nil
+    }
+
+    func generate(key: String, source: (url: URL, headers: [String: String])) {
+        guard !inFlight.contains(key), image(for: key) == nil else { return }
+        inFlight.insert(key)
+        DispatchQueue.global(qos: .utility).async {
+            let options: [String: Any] = source.headers.isEmpty
+                ? [:]
+                : ["AVURLAssetHTTPHeaderFieldsKey": source.headers]
+            let asset = AVURLAsset(url: source.url, options: options)
+            let gen = AVAssetImageGenerator(asset: asset)
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 320, height: 320)
+            // 尝试多个时间点：部分视频首帧/1s 处不是关键帧，取第一个成功生成的
+            let times: [CMTime] = [CMTime(seconds: 0.1, preferredTimescale: 600),
+                                   CMTime(seconds: 1, preferredTimescale: 600),
+                                   CMTime.zero]
+            var result: UIImage?
+            for t in times {
+                if let cg = try? gen.copyCGImage(at: t, actualTime: nil) {
+                    result = UIImage(cgImage: cg)
+                    break
+                }
+            }
+            let img = result
+            if let img = img, let data = img.jpegData(compressionQuality: 0.8) {
+                try? data.write(to: self.diskDir.appendingPathComponent(key + ".jpg"))
+            }
+            DispatchQueue.main.async {
+                self.inFlight.remove(key)
+                if let img = img {
+                    self.cache[key] = img
+                    self.version += 1
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 视频缩略图（仅视频文件显示首帧；非视频文件使用音乐封面，不显示视频缩略图）
 private struct VideoThumbnail: View {
     @EnvironmentObject var state: AppState
+    @ObservedObject private var store = VideoThumbnailStore.shared
     let song: Song
-    @State private var image: UIImage?
+
+    /// 缓存 key：远端 URL 优先，其次本地文件名，最后歌曲 id
+    private var cacheKey: String {
+        let raw = song.remoteURL ?? song.fileName ?? song.id.uuidString
+        return raw.utf8.map { String(format: "%02x", $0) }.joined()
+    }
 
     var body: some View {
         ZStack {
-            if let img = image {
-                Image(uiImage: img).resizable().scaledToFill()
+            if let img = store.image(for: cacheKey) {
+                Image(uiImage: img)
+                    .resizable().scaledToFill()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
             } else {
                 Rectangle().fill(Theme.card2)
                 Image(systemName: "video.fill").font(.title3).foregroundStyle(Theme.accent.opacity(0.7))
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { generate() }
     }
 
     private func generate() {
-        guard image == nil else { return }
-        guard let url = thumbnailURL() else { return }
-        let asset = AVAsset(url: url)
-        let gen = AVAssetImageGenerator(asset: asset)
-        gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 200, height: 200)
-        let time = CMTime(seconds: 1, preferredTimescale: 600)
-        gen.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { _, cg, _, _, _ in
-            if let cg = cg {
-                let ui = UIImage(cgImage: cg)
-                DispatchQueue.main.async { self.image = ui }
-            }
-        }
-    }
-
-    private func thumbnailURL() -> URL? {
-        // 本地文件
-        if let name = song.fileName {
-            let local = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("imported", isDirectory: true).appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: local.path) { return local }
-        }
-        // 网络缓存
-        if let remote = song.remoteURL {
-            // 通过 AppState 的缓存映射查找（若命中）
-            if let cached = state.webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
-                return URL(fileURLWithPath: cached)
-            }
-            return URL(string: remote)
-        }
-        return nil
+        guard store.image(for: cacheKey) == nil,
+              let source = state.thumbnailSource(for: song) else { return }
+        store.generate(key: cacheKey, source: source)
     }
 }
 

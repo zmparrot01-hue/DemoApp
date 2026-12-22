@@ -872,6 +872,33 @@ class AppState: ObservableObject {
         return img
     }
 
+    /// 视频缩略图生成用的资源：本地文件/已缓存网络文件返回本地 URL；
+    /// WebDAV 返回带 userinfo 的 URL 并附 Authorization 头；SMB 未缓存返回 nil（显示占位图）。
+    func thumbnailSource(for song: Song) -> (url: URL, headers: [String: String])? {
+        if let name = song.fileName {
+            let local = importedDir.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: local.path) { return (local, [:]) }
+        }
+        if let remote = song.remoteURL,
+           let cached = webdavCacheMap[remote],
+           FileManager.default.fileExists(atPath: cached) {
+            return (URL(fileURLWithPath: cached), [:])
+        }
+        if let remote = song.remoteURL, let config = webdavConfig(for: song) {
+            switch config {
+            case .webdav(let c):
+                guard let u = URL(string: WebDAVService.streamingURLString(remote: remote, config: c)) else { return nil }
+                var headers: [String: String] = [:]
+                if let auth = WebDAVService.authorizationHeader(c) { headers["Authorization"] = auth }
+                return (u, headers)
+            case .smb:
+                return nil
+            }
+        }
+        if let remote = song.remoteURL, let u = URL(string: remote) { return (u, [:]) }
+        return nil
+    }
+
     // MARK: - 播放
     /// 从媒体列表点播：记录来源分类，并自动跳转到对应播放界面
     func playFromList(_ song: Song, categoryId: UUID) {
@@ -1131,13 +1158,10 @@ class AppState: ObservableObject {
         }
     }
 
-    /// 关闭视频播放页但保留当前媒体（返回媒体列表）
+    /// 关闭视频播放页 = 真实关闭：彻底停止引擎、清空当前媒体与系统媒体信息。
+    /// 音频界面从此与视频完全隔离——关闭视频后不再残留视频音频、不再显示"视频正在播放"窗口。
     func closeVideoPlayer() {
-        videoEngine?.detach()
-        videoEngine = nil
-        showVideoPlayer = false
-        isPlaying = false
-        updateNowPlayingInfo()
+        stopPlayback()
     }
 
     func playNext(auto: Bool = false) {

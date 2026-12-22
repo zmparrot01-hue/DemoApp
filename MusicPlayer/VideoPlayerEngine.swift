@@ -8,6 +8,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import AVFoundation
 
 /// 视频画面方向
 enum VideoOrientation: String {
@@ -19,6 +20,8 @@ enum VideoOrientation: String {
 /// 视频播放引擎（每个视频页一个实例）
 class VideoPlayerEngine: ObservableObject {
     @Published var isPlaying: Bool = false
+    /// 静音状态：视频默认静音，音频默认不静音；点击喇叭图标切换
+    @Published var isMuted: Bool = true
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
     @Published var isPrepared: Bool = false
@@ -60,6 +63,8 @@ class VideoPlayerEngine: ObservableObject {
         self.remoteURL = remoteURL
         self.headers = headers
         self.isAudio = isAudio
+        // 视频默认静音；音频（隐藏宿主播放）不静音，音量交给系统
+        self.isMuted = !isAudio
     }
 
     /// 在渲染视图容器出现后调用，创建并启动播放器
@@ -102,8 +107,9 @@ class VideoPlayerEngine: ObservableObject {
             self.isPlaying = false
         }
 
-        // 音量完全交给系统音量（音量键 / MPVolumeView）控制，引擎内部保持满值避免二次衰减
-        a.playbackVolume = 1.0
+        // 应用静音状态：视频默认静音（音量 0）；取消静音后引擎保持满值，
+        // 实际音量完全由系统音量键 / MPVolumeView 决定，避免引擎二次衰减。
+        applyVolume()
         startBufferSampling()
         a.prepareAndPlay()
     }
@@ -168,6 +174,23 @@ class VideoPlayerEngine: ObservableObject {
 
     func setVolume(_ volume: Float) {
         adapter?.playbackVolume = volume
+    }
+
+    /// 切换静音：静音时音量 0；取消静音时按当前系统音量播放（引擎不二次衰减）
+    func toggleMute() {
+        isMuted.toggle()
+        applyVolume()
+    }
+
+    private func applyVolume() {
+        guard let a = adapter else { return }
+        if isMuted {
+            a.playbackVolume = 0
+        } else {
+            // 引擎保持满值，实际音量交由系统音量键 / MPVolumeView 控制，
+            // 即“根据目前系统音量播放”，避免二次衰减导致声音偏小。
+            a.playbackVolume = 1.0
+        }
     }
 
     func setFillScreen(_ fill: Bool) {

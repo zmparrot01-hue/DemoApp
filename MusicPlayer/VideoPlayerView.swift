@@ -174,9 +174,11 @@ struct VideoPlayerView: View {
                 playPauseButton
                     .frame(width: 44, height: 44)
 
-                // 右列：下一集 + 字（靠左，贴近播放按钮）
-                HStack(spacing: 18) {
+                // 右列：下一集 + 喇叭 + 字（靠左，贴近播放按钮）
+                HStack(spacing: 14) {
                     controlButton(systemImage: "forward.end.fill", size: 17) { state.playNext() }
+                        .frame(width: 40, height: 40)
+                    muteButton
                         .frame(width: 40, height: 40)
                     subtitleButtonSmall
                         .frame(width: 40, height: 40)
@@ -198,6 +200,21 @@ struct VideoPlayerView: View {
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(.white)
                     .offset(x: engine.isPlaying ? 0 : 1)
+            }
+        }
+        .buttonStyle(.plain)
+        .environment(\.colorScheme, .dark)
+    }
+
+    // 喇叭静音按钮：默认静音（speaker.slash），点击后按系统音量播放
+    private var muteButton: some View {
+        Button { engine.toggleMute() } label: {
+            ZStack {
+                Circle().fill(Material.ultraThin)
+                Circle().stroke(Color.white.opacity(engine.isMuted ? 0.5 : 0.22), lineWidth: 0.8)
+                Image(systemName: engine.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
             }
         }
         .buttonStyle(.plain)

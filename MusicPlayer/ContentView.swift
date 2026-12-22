@@ -32,7 +32,15 @@ struct ContentView: View {
                 .tag(3)
         }
         .tint(Theme.accent)
-        .fullScreenCover(isPresented: $state.showVideoPlayer) {
+        .fullScreenCover(isPresented: $state.showVideoPlayer, onDismiss: {
+            // 系统手势下滑关闭视频页时不会走 VideoPlayerView.close()，
+            // 必须在这里兜底真实停止视频引擎，避免音频残留后台继续播放。
+            // 若当前媒体已切成音频（视频播完自动下一首），则不误伤音频引擎。
+            if state.currentSong?.isVideo == true,
+               let engine = state.videoEngine, !engine.isAudio {
+                state.closeVideoPlayer()
+            }
+        }) {
             if let engine = state.videoEngine {
                 VideoPlayerView(engine: engine)
                     .environmentObject(state)
