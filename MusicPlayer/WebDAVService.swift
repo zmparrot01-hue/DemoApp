@@ -145,7 +145,22 @@ class WebDAVService {
             completion(.failure(davError(-1, "地址无效")))
             return
         }
-        var req = request(for: url, method: "PROPFIND", config: config)
+        listItems(at: url, config: config, completion: completion)
+    }
+
+    /// 直接在指定目录 URL 上执行 PROPFIND。
+    /// 子目录浏览必须用服务器返回的 href 解析出的 URL，绝不能再用字符串重建 path，
+    /// 否则不同服务器 href 形态（绝对/相对/完整 URL）会导致拼接错误从而 404。
+    static func listItems(at url: URL, config: WebDAVConfig,
+                          completion: @escaping (Result<[WebDAVItem], Error>) -> Void) {
+        // WebDAV 目录 URL 必须以 / 结尾：不少服务器（IIS / 群晖 / nginx-dav）对不带斜杠的
+        // 目录 PROPFIND 会返回 404 或 301，且跟随重定向后 PROPFIND 方法丢失 —— 这是"时好时坏"的主因
+        var dirURL = url
+        if !dirURL.path.hasSuffix("/"), var comps = URLComponents(url: dirURL, resolvingAgainstBaseURL: false) {
+            comps.path += "/"
+            dirURL = comps.url ?? dirURL
+        }
+        var req = request(for: dirURL, method: "PROPFIND", config: config)
         req.setValue("1", forHTTPHeaderField: "Depth")
         req.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = propfindBody()
@@ -225,20 +240,54 @@ class WebDAVService {
         task.resume()
     }
 
+    /// 把服务器返回的 href 解析成绝对 URL。
+    /// WebDAV 服务器的 href 有三种形态：完整 URL / 从服务器根开始的绝对路径 / 相对当前目录的路径，
+    /// 必须分别处理，不能简单地取文件名再拼回 base.path（那正是子目录 404 的根源）。
+    static func absoluteURL(from href: String, base: URL) -> URL? {
+        let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // 1) 完整 URL（不少 NAS 直接返回带 http(s) 的 href）
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            return URL(string: trimmed)
+        }
+        // 2) href 常已是百分号编码；先解码再按路径字符编码，避免 % 被二次编码成 %25
+        let decoded = trimmed.removingPercentEncoding ?? trimmed
+        let encoded = decoded.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? decoded
+        if encoded.hasPrefix("/") {
+            // 绝对路径：以 base 的 scheme/host/port 为根重建，忽略 base 的路径部分
+            var comps = URLComponents()
+            comps.scheme = base.scheme
+            comps.user = base.user
+            comps.password = base.password
+            comps.host = base.host
+            comps.port = base.port
+            comps.path = encoded
+            return comps.url
+        }
+        // 3) 相对当前目录
+        return URL(string: encoded, relativeTo: base)?.absoluteURL
+    }
+
     // 解析出可播放的完整 URL（供 Song.remoteURL 使用）
     static func resolveURL(for item: WebDAVItem, config: WebDAVConfig) -> URL? {
         guard let base = makeURL(config) else { return nil }
-        if item.href.hasPrefix("http://") || item.href.hasPrefix("https://") {
-            return URL(string: item.href)
-        }
-        // href 可能已经是百分号编码，先解码再编码，避免 % 被二次编码成 %25
-        let decoded = item.href.removingPercentEncoding ?? item.href
-        let encoded = decoded.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? decoded
-        return URL(string: encoded, relativeTo: base)?.absoluteURL
+        return absoluteURL(from: item.href, base: base)
     }
 
     static func remoteURLString(for item: WebDAVItem, config: WebDAVConfig) -> String {
         resolveURL(for: item, config: config)?.absoluteString ?? item.href
+    }
+
+    /// 给 FSPlayer 直接流式播放用的 URL：把 Basic Auth 凭证嵌入 URL（FFmpeg 原生支持 user:pass@host）。
+    /// 这样网络视频无需先整文件下载到本地即可边下边播。
+    static func streamingURLString(remote: String, config: WebDAVConfig) -> String {
+        guard let url = URL(string: remote),
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return remote }
+        if !config.username.isEmpty {
+            comps.user = config.username
+            comps.password = config.password
+        }
+        return comps.url?.absoluteString ?? remote
     }
 
     // MARK: - 工具

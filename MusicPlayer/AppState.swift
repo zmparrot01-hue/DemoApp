@@ -53,6 +53,9 @@ class AppState: ObservableObject {
     /// 网络目录浏览：每个分类当前所在的子目录栈 / 该目录原始条目（含文件夹）
     @Published var webdavPathStacks: [UUID: [String]] = [:]
     @Published var webdavFolderItems: [UUID: [WebDAVItem]] = [:]
+    /// WebDAV 每个分类的目录 URL 栈：栈底是分类配置的根目录，进入子目录时压入服务器 href 解析出的真实 URL。
+    /// 子目录导航完全基于这些真实 URL，不再用「目录名拼回 base.path」的方式，彻底避免不同服务器 href 结构导致的 404
+    private var webdavDirectoryURLStacks: [UUID: [URL]] = [:]
 
     /// remoteURL -> 本地缓存文件路径（WebDAV 与 SMB 共用）
     var webdavCacheMap: [String: String] = [:]
@@ -415,6 +418,9 @@ class AppState: ObservableObject {
                     }
                     self.categories[idx].name = trimmed
                     self.categories[idx].webdav = config
+                    // 配置已变：清空旧的目录栈，从新配置根目录重新浏览
+                    self.webdavDirectoryURLStacks[id] = nil
+                    self.webdavPathStacks[id] = nil
                     self.save()
                     self.webdavMessages[id] = "保存成功，正在重新加载目录音频…"
                     finish(true, "保存成功，正在重新加载目录音频…")
@@ -500,28 +506,23 @@ class AppState: ObservableObject {
         }
     }
 
-    /// WebDAV 当前所在目录（基础路径 + 已进入的子目录）
-    private func webdavConfigAtCurrentPath(_ id: UUID, base: WebDAVConfig) -> WebDAVConfig {
-        var cfg = base
-        let stack = webdavPathStacks[id] ?? []
-        guard !stack.isEmpty else { return cfg }
-        var p = cfg.path
-        if !p.hasSuffix("/") { p += "/" }
-        cfg.path = p + stack.joined(separator: "/")
-        return cfg
+    /// 当前 WebDAV 分类正在浏览的目录 URL（栈底为根目录，栈顶为当前目录）
+    private func webdavCurrentURL(_ id: UUID, base: WebDAVConfig) -> URL? {
+        if let url = webdavDirectoryURLStacks[id]?.last { return url }
+        return WebDAVService.makeURL(base)
     }
 
-    /// 加载当前 WebDAV 目录（音频作为歌曲，文件夹单独展示供进入）
+    /// 加载当前 WebDAV 目录（音频/视频作为媒体项，文件夹单独展示供进入）
     func loadWebDAVCategory(_ id: UUID) {
         guard let cat = categories.first(where: { $0.id == id }),
               cat.source == .webdav, let baseConfig = cat.webdav else { return }
-        let config = webdavConfigAtCurrentPath(id, base: baseConfig)
+        guard let dirURL = webdavCurrentURL(id, base: baseConfig) else { return }
         webdavLoadingCategoryId = id
         webdavLoadProgress = 0
         webdavError = ""
         webdavMessages[id] = "正在连接 WebDAV 并扫描目录…"
 
-        WebDAVService.listItems(config: config) { [weak self] result in
+        WebDAVService.listItems(at: dirURL, config: baseConfig) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.webdavLoadingCategoryId = nil
@@ -538,7 +539,9 @@ class AppState: ObservableObject {
                     let existing = Set(self.categories[idx].songs.compactMap { $0.remoteURL })
                     var newSongs: [Song] = []
                     for item in mediaItems {
-                        let urlString = WebDAVService.remoteURLString(for: item, config: config)
+                        // 基于「当前目录真实 URL」解析 href，兼容绝对/相对/完整 URL 三种形态
+                        let urlString = WebDAVService.absoluteURL(from: item.href, base: dirURL)?.absoluteString
+                            ?? item.href
                         if existing.contains(urlString) { continue }
                         let name = (item.name as NSString).deletingPathExtension
                         let isVideo = Song.isVideoFile(item.name)
@@ -565,24 +568,36 @@ class AppState: ObservableObject {
         }
     }
 
-    /// 进入 WebDAV 子文件夹
+    /// 进入 WebDAV 子文件夹：直接用服务器返回的 href 解析出真实 URL 压栈
     func enterWebDAVFolder(_ id: UUID, item: WebDAVItem) {
         guard item.isDirectory else { return }
-        let decoded = item.href.removingPercentEncoding ?? item.href
-        let name = (decoded as NSString).lastPathComponent
-        guard !name.isEmpty else { return }
+        guard let cat = categories.first(where: { $0.id == id }),
+              let baseConfig = cat.webdav,
+              let currentURL = webdavCurrentURL(id, base: baseConfig),
+              let childURL = WebDAVService.absoluteURL(from: item.href, base: currentURL) else { return }
+        // URL 栈：根目录由 makeURL 得到，这里压入的是子目录的真实地址
+        var urls = webdavDirectoryURLStacks[id] ?? []
+        if urls.isEmpty, let root = WebDAVService.makeURL(baseConfig) { urls = [root] }
+        urls.append(childURL)
+        webdavDirectoryURLStacks[id] = urls
+
+        // 路径文字栈仅用于界面显示
         var stack = webdavPathStacks[id] ?? []
-        stack.append(name)
+        stack.append(item.name)
         webdavPathStacks[id] = stack
         reloadWebDAVCategory(id)
     }
 
-    /// 返回 WebDAV 上一级目录
+    /// 返回 WebDAV 上一级目录：同步回退 URL 栈与显示栈
     func goUpWebDAVFolder(_ id: UUID) {
         var stack = webdavPathStacks[id] ?? []
         guard !stack.isEmpty else { return }
         stack.removeLast()
         webdavPathStacks[id] = stack
+        if var urls = webdavDirectoryURLStacks[id], urls.count > 1 {
+            urls.removeLast()
+            webdavDirectoryURLStacks[id] = urls
+        }
         reloadWebDAVCategory(id)
     }
 
@@ -820,13 +835,17 @@ class AppState: ObservableObject {
         // 统一关闭媒体列表 sheet，避免 sheet 与全屏播放页同时呈现产生冲突；
         // 返回时再按来源分类重新打开列表。
         enteredCategoryId = nil
-        if !song.isVideo {
+        if song.isVideo {
+            // 视频：等列表 sheet dismiss 完成后再弹出全屏播放页，避免同帧呈现冲突。
+            // startVideoEngine 会立即创建引擎并 showVideoPlayer，网络视频边下边播。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.play(song)
+            }
+        } else {
             // 音频：跳转到「正在播放」页
             selectedTab = 0
+            play(song)
         }
-        // 视频：showVideoPlayer 由 playVideo → startVideoEngine 在引擎就绪后设置，
-        // 避免远程视频下载期间出现空白播放页。
-        play(song)
     }
 
     func play(_ song: Song) {
@@ -902,28 +921,44 @@ class AppState: ObservableObject {
         }
     }
 
-    /// 视频播放：网络资源先下载到本地，再把本地路径交给 FSPlayer
+    /// 视频播放：
+    /// - 本地视频直接用本地路径
+    /// - WebDAV 网络视频直接把带认证的流 URL 交给 FSPlayer 边下边播，立即弹出播放页
+    /// - SMB 视频通过 SMBClient 下载到本地后再播放（SMBClient 不支持 HTTP 流式直连）
     private func playVideo(_ song: Song) {
         if let remote = song.remoteURL, let config = webdavConfig(for: song) {
-            if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
-                startVideoEngine(content: cached, title: song.title)
+            switch config {
+            case .webdav(let c):
+                // 有本地缓存则优先用缓存（秒开），否则直接流式播放网络 URL
+                let content: String
+                if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
+                    content = cached
+                } else {
+                    content = WebDAVService.streamingURLString(remote: remote, config: c)
+                }
+                startVideoEngine(content: content, title: song.title, remoteURL: remote)
+                return
+            case .smb:
+                if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
+                    startVideoEngine(content: cached, title: song.title, remoteURL: remote)
+                    return
+                }
+                webdavLoadProgress = 0
+                toastMessage = "正在加载 SMB 视频到本地…"
+                let item = WebDAVItem(name: (remote as NSString).lastPathComponent,
+                                      href: remote, size: 0, isDirectory: false)
+                downloadRemote(item: item, config: config, song: song) { [weak self] result in
+                    guard let self = self else { return }
+                    switch result {
+                    case .success(let localURL):
+                        self.startVideoEngine(content: localURL.path, title: song.title, remoteURL: remote)
+                    case .failure(let err):
+                        self.isPlaying = false
+                        self.toastMessage = "视频加载失败：\(err.localizedDescription)"
+                    }
+                }
                 return
             }
-            webdavLoadProgress = 0
-            toastMessage = "正在加载网络视频…"
-            let item = WebDAVItem(name: (remote as NSString).lastPathComponent,
-                                  href: remote, size: 0, isDirectory: false)
-            downloadRemote(item: item, config: config, song: song) { [weak self] result in
-                guard let self = self else { return }
-                switch result {
-                case .success(let localURL):
-                    self.startVideoEngine(content: localURL.path, title: song.title)
-                case .failure(let err):
-                    self.isPlaying = false
-                    self.toastMessage = "视频加载失败：\(err.localizedDescription)"
-                }
-            }
-            return
         }
         if let name = song.fileName {
             let url = importedDir.appendingPathComponent(name)
@@ -938,9 +973,9 @@ class AppState: ObservableObject {
         }
     }
 
-    /// 创建视频引擎并弹出全屏播放页
-    private func startVideoEngine(content: String, title: String) {
-        let engine = VideoPlayerEngine(content: content, title: title, remoteURL: currentSong?.remoteURL)
+    /// 创建视频引擎并立即弹出全屏播放页（网络视频边下边播，不再等整文件下载）
+    private func startVideoEngine(content: String, title: String, remoteURL: String? = nil) {
+        let engine = VideoPlayerEngine(content: content, title: title, remoteURL: remoteURL)
         engine.onFinished = { [weak self] in
             DispatchQueue.main.async { self?.playNext(auto: true) }
         }
@@ -948,6 +983,16 @@ class AppState: ObservableObject {
         showVideoPlayer = true
         isPlaying = true
         updateNowPlayingInfo()
+    }
+
+    /// 从「正在播放」页打开视频播放页：若引擎已被释放则按当前媒体重建，保证一定能弹出真实画面
+    func openVideoPlayerFromNowPlaying() {
+        guard let song = currentSong, song.isVideo else { return }
+        if videoEngine == nil {
+            play(song)
+        } else {
+            showVideoPlayer = true
+        }
     }
 
     /// 网络资源下载（WebDAV / SMB 自动分流），成功后写入缓存映射

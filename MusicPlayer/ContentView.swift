@@ -36,6 +36,14 @@ struct ContentView: View {
             if let engine = state.videoEngine {
                 VideoPlayerView(engine: engine)
                     .environmentObject(state)
+            } else {
+                ZStack {
+                    Theme.bg.ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ProgressView().tint(Theme.accent)
+                        Text("正在准备视频播放…").font(.caption).foregroundStyle(Theme.sub)
+                    }
+                }
             }
         }
         .fullScreenCover(isPresented: $state.showAutoStop) {

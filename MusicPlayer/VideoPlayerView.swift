@@ -29,6 +29,14 @@ struct VideoPlayerView: View {
                 .ignoresSafeArea()
                 .onTapGesture { toggleControls() }
 
+            // 首次缓冲提示（网络流边下边播，准备完成前FSPlayer画面为黑）
+            if !engine.isPrepared && engine.errorMessage.isEmpty {
+                VStack(spacing: 12) {
+                    ProgressView().tint(.white)
+                    Text("正在加载视频…").font(.caption).foregroundStyle(.white.opacity(0.85))
+                }
+            }
+
             // 顶部栏
             VStack {
                 HStack(spacing: 14) {

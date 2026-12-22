@@ -26,9 +26,9 @@ struct NowPlayingView: View {
                             Text("视频正在播放").font(.title3.bold()).foregroundStyle(.white)
                             Text(state.currentSong?.title ?? "").font(.subheadline).foregroundStyle(Theme.sub)
                             Button {
-                                state.showVideoPlayer = true
+                                state.openVideoPlayerFromNowPlaying()
                             } label: {
-                                Label("返回视频播放", systemImage: "rectangle.fill.on.rectangle.fill")
+                                Label("打开视频播放", systemImage: "rectangle.fill.on.rectangle.fill")
                                     .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                                     .padding(.horizontal, 20).padding(.vertical, 10)
                                     .background(Theme.gradient()).clipShape(Capsule())
