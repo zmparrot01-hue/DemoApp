@@ -113,19 +113,14 @@ struct CategoriesView: View {
                 .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
             }
         }
-        .sheet(isPresented: $showNewCategory) {
-            newCategorySheet
-                .presentationBackground(Theme.bg)
-        }
+        .sheet(isPresented: $showNewCategory) { newCategorySheet }
         .sheet(item: $editingCategory) { cat in
             NewCategorySheet(editing: cat)
                 .environmentObject(state)
-                .presentationBackground(Theme.bg)
         }
         .sheet(isPresented: enteredBinding) {
             CategorySongsView(categoryId: enteredCategoryId ?? UUID())
                 .environmentObject(state)
-                .presentationBackground(Theme.bg)
         }
     }
 
@@ -283,7 +278,6 @@ private struct NewCategorySheet: View {
             .navigationTitle(editing != nil ? "修改分类" : "新建分类")
             .navigationBarTitleDisplayMode(.inline)
             .scrollDismissesKeyboard(.interactively)
-            .presentationBackground(Theme.bg)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }.foregroundStyle(Theme.sub)

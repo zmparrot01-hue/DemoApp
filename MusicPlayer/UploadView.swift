@@ -226,7 +226,6 @@ struct UploadView: View {
                     state.toastMessage = "请先创建并进入一个分类"
                 }
             }
-            .presentationBackground(Theme.bg)
         }
         .sheet(isPresented: $state.showCategoryPickerForImport) {
             ImportCategoryPicker()
@@ -296,7 +295,6 @@ private struct ImportCategoryPicker: View {
                     Button("完成") { dismiss() }.foregroundStyle(Theme.accent)
                 }
             }
-            .presentationBackground(Theme.bg)
         }
     }
 }
