@@ -33,11 +33,11 @@ struct VideoPlayerView: View {
             // 顶部 / 底部黑色渐变遮罩（提升控件对比度）
             VStack {
                 LinearGradient(colors: [Color.black.opacity(0.65), Color.black.opacity(0)],
-                               start: .top, end: .bottom)
+                               startPoint: .top, endPoint: .bottom)
                     .frame(height: 140)
                 Spacer()
                 LinearGradient(colors: [Color.black.opacity(0), Color.black.opacity(0.78)],
-                               start: .top, end: .bottom)
+                               startPoint: .top, endPoint: .bottom)
                     .frame(height: 190)
             }
             .ignoresSafeArea()
@@ -180,7 +180,7 @@ struct VideoPlayerView: View {
     private var playPauseButton: some View {
         Button { engine.togglePlay() } label: {
             ZStack {
-                Circle().fill(.ultraThinMaterial)
+                Circle().fill(Material.ultraThin)
                 Circle().stroke(Color.white.opacity(0.28), lineWidth: 0.8)
                 Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 30, weight: .semibold))
@@ -196,7 +196,9 @@ struct VideoPlayerView: View {
     private var subtitleButton: some View {
         Button { showSubtitlePanel.toggle() } label: {
             ZStack {
-                Circle().fill(engine.subtitleActive ? Theme.accent.opacity(0.9) : .ultraThinMaterial)
+                Circle().fill(engine.subtitleActive
+                              ? AnyShapeStyle(Theme.accent.opacity(0.9))
+                              : AnyShapeStyle(Material.ultraThin))
                 Circle().stroke(Color.white.opacity(engine.subtitleActive ? 0.5 : 0.22), lineWidth: 0.8)
                 Text("字").font(.system(size: 20, weight: .semibold)).foregroundStyle(.white)
             }
@@ -234,22 +236,22 @@ struct VideoPlayerView: View {
 
     // MARK: - 通用玻璃按钮
     private func glassButton(systemImage: String, size: CGFloat, action: @escaping () -> Void) -> some View {
-        Button(action: action) label: {
+        Button(action: action, label: {
             ZStack {
-                Circle().fill(.ultraThinMaterial)
+                Circle().fill(Material.ultraThin)
                 Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.8)
                 Image(systemName: systemImage).font(.system(size: size, weight: .semibold)).foregroundStyle(.white)
             }
             .frame(width: 44, height: 44)
-        }
+        })
         .buttonStyle(.plain)
         .environment(\.colorScheme, .dark)
     }
 
     private func controlButton(systemImage: String, size: CGFloat, action: @escaping () -> Void) -> some View {
-        Button(action: action) label: {
+        Button(action: action, label: {
             Image(systemName: systemImage).font(.system(size: size, weight: .semibold)).foregroundStyle(.white)
-        }
+        })
         .buttonStyle(.plain)
         .frame(width: 52, height: 52)
         .contentShape(Circle())
