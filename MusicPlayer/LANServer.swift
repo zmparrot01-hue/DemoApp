@@ -108,6 +108,17 @@ class LANServer: ObservableObject {
         refreshIP()
         sessionID &+= 1
         let mySession = sessionID
+
+        // 看门狗在主线程直接安排，确保按钮一定会在 4 秒内退出「开启中」
+        startWatchdog?.cancel()
+        let wd = DispatchWorkItem { [weak self] in
+            guard let self = self, self.sessionID == mySession, self.isStarting else { return }
+            self.stop()
+            self.lastMessage = "服务启动超时，请检查 Wi-Fi 后重试"
+        }
+        startWatchdog = wd
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: wd)
+
         queue.async { [weak self] in
             guard let self = self else { return }
             let ip = Self.wifiIPAddress()
@@ -172,25 +183,6 @@ class LANServer: ObservableObject {
                 }
             }
             newListener.start(queue: self.queue)
-
-            // 看门狗：若 5 秒仍未就绪则给出明确失败提示，避免按钮一直卡在「开启中」
-            let wd = DispatchWorkItem { [weak self] in
-                DispatchQueue.main.async {
-                    guard let self = self, self.sessionID == session, self.isStarting else { return }
-                    self.isStarting = false
-                    self.isRunning = false
-                    self.listener?.stateUpdateHandler = nil
-                    let old = self.listener
-                    self.listener = nil
-                    self.queue.async { old?.cancel() }
-                    self.lastMessage = "服务启动超时，请检查 Wi-Fi 后重试"
-                }
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.sessionID == session else { return }
-                self.startWatchdog = wd
-                DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: wd)
-            }
         }
     }
 
@@ -215,7 +207,7 @@ class LANServer: ObservableObject {
             self.listener?.stateUpdateHandler = nil
             let old = self.listener
             self.listener = nil
-            self.queue.async { old?.cancel() }
+            old?.cancel()
             self.lastMessage = "服务启动失败：\(error.localizedDescription)"
         }
     }
@@ -228,7 +220,7 @@ class LANServer: ObservableObject {
         let old = listener
         listener = nil
         old?.stateUpdateHandler = nil
-        queue.async { old?.cancel() }
+        old?.cancel()
         isStarting = false
         isRunning = false
         port = 80

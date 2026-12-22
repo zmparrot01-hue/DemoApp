@@ -94,19 +94,22 @@ struct AlbumArt: View {
             DiscCutout(radius: disc / 2)
                 .fill(Theme.bg, style: FillStyle(eoFill: true))
 
-            // 静止的唱片纹路与中心轴孔（叠在旋转封面之上）
-            ZStack {
-                Circle().stroke(Color.white.opacity(0.16), lineWidth: 1.2)
-                Circle().stroke(Color.white.opacity(0.09), lineWidth: 1).scaleEffect(0.94)
-                Circle().stroke(Color.white.opacity(0.07), lineWidth: 1).scaleEffect(0.84)
-                Circle().stroke(Color.white.opacity(0.07), lineWidth: 1).scaleEffect(0.74)
-                Circle().stroke(Color.white.opacity(0.06), lineWidth: 1).scaleEffect(0.64)
-                Circle().fill(Color(hex: "0B0D14")).frame(width: disc * 0.17, height: disc * 0.17)
-                Circle().stroke(Color.white.opacity(0.18), lineWidth: 1)
-                    .frame(width: disc * 0.17, height: disc * 0.17)
-                Circle().fill(Color(hex: "3A4160")).frame(width: disc * 0.055, height: disc * 0.055)
+            // 只有没有真实封面时才叠加唱片纹路与中心轴孔；
+            // 有封面时完整展示封面，不做任何遮挡
+            if image == nil {
+                ZStack {
+                    Circle().stroke(Color.white.opacity(0.16), lineWidth: 1.2)
+                    Circle().stroke(Color.white.opacity(0.09), lineWidth: 1).scaleEffect(0.94)
+                    Circle().stroke(Color.white.opacity(0.07), lineWidth: 1).scaleEffect(0.84)
+                    Circle().stroke(Color.white.opacity(0.07), lineWidth: 1).scaleEffect(0.74)
+                    Circle().stroke(Color.white.opacity(0.06), lineWidth: 1).scaleEffect(0.64)
+                    Circle().fill(Color(hex: "0B0D14")).frame(width: disc * 0.17, height: disc * 0.17)
+                    Circle().stroke(Color.white.opacity(0.18), lineWidth: 1)
+                        .frame(width: disc * 0.17, height: disc * 0.17)
+                    Circle().fill(Color(hex: "3A4160")).frame(width: disc * 0.055, height: disc * 0.055)
+                }
+                .frame(width: disc, height: disc)
             }
-            .frame(width: disc, height: disc)
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.06))

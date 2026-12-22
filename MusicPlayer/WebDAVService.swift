@@ -33,21 +33,42 @@ class WebDAVService {
         return URLSession(configuration: cfg)
     }
 
-    /// 容错构造 URL：自动去掉主机地址里误填的协议，逐段编码中文/空格路径
+    /// 容错构造 URL：支持主机栏里填协议/端口/完整地址，路径自动编码中文与空格
     static func makeURL(_ config: WebDAVConfig) -> URL? {
         var host = config.host.trimmingCharacters(in: .whitespacesAndNewlines)
-        host = host.replacingOccurrences(of: "https://", with: "")
-        host = host.replacingOccurrences(of: "http://", with: "")
-        if let slash = host.firstIndex(of: "/") { host = String(host[..<slash]) }
         guard !host.isEmpty else { return nil }
+        var scheme = config.useHTTPS ? "https" : "http"
+        var explicitPort: Int? = nil
+
+        // 用户可能直接粘贴了 http://host:port/path
+        if host.contains("://") {
+            if let comps = URLComponents(string: host), let h = comps.host {
+                host = h
+                explicitPort = comps.port
+                if let s = comps.scheme { scheme = s }
+            } else {
+                host = host.components(separatedBy: "://").last ?? host
+            }
+        }
+        if let slash = host.firstIndex(of: "/") { host = String(host[..<slash]) }
+        // 主机里若已带端口，优先使用，避免拼出 host:8080:8080
+        if let colon = host.lastIndex(of: ":"),
+           let p = Int(host[host.index(after: colon)...]) {
+            explicitPort = p
+            host = String(host[..<colon])
+        }
+        guard !host.isEmpty else { return nil }
+
         var p = config.path.trimmingCharacters(in: .whitespacesAndNewlines)
         if p.isEmpty { p = "/" }
         if !p.hasPrefix("/") { p = "/" + p }
-        let encoded = p.components(separatedBy: "/").map {
-            $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? $0
-        }.joined(separator: "/")
-        let scheme = config.useHTTPS ? "https" : "http"
-        return URL(string: "\(scheme)://\(host):\(config.port)\(encoded)")
+
+        var comps = URLComponents()
+        comps.scheme = scheme
+        comps.host = host
+        comps.port = explicitPort ?? config.port
+        comps.path = p
+        return comps.url
     }
 
     private static func request(for url: URL, method: String, config: WebDAVConfig) -> URLRequest {
@@ -143,6 +164,13 @@ class WebDAVService {
                 return
             }
             let items = parseMultistatus(data: data)
+            // 服务器返回了 multistatus 却解析不到任何条目，说明目录解析失败，
+            // 明确提示用户，避免误以为「连接成功但目录为空」
+            let xml = String(data: data, encoding: .utf8) ?? ""
+            if items.isEmpty && xml.localizedCaseInsensitiveContains("multistatus") {
+                completion(.failure(davError(-3, "已连接，但服务器返回的目录格式无法解析，请检查 WebDAV 服务类型")))
+                return
+            }
             let audio = items.filter { !$0.isDirectory && isAudioFile($0.name) }
             completion(.success(audio))
         }.resume()
@@ -193,7 +221,9 @@ class WebDAVService {
         if item.href.hasPrefix("http://") || item.href.hasPrefix("https://") {
             return URL(string: item.href)
         }
-        let encoded = item.href.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? item.href
+        // href 可能已经是百分号编码，先解码再编码，避免 % 被二次编码成 %25
+        let decoded = item.href.removingPercentEncoding ?? item.href
+        let encoded = decoded.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? decoded
         return URL(string: encoded, relativeTo: base)?.absoluteURL
     }
 
@@ -241,11 +271,18 @@ private class MultistatusParser: NSObject, XMLParserDelegate {
     private var inSize = false
     private var currentElement = ""
 
+    /// XMLParser 对带命名空间的标签会返回 "d:response" 这样的名字，
+    /// 统一取冒号后的本地名才能正确匹配（这是之前一直列不出文件的根因）
+    private static func localName(_ name: String) -> String {
+        guard let i = name.lastIndex(of: ":") else { return name }
+        return String(name[name.index(after: i)...])
+    }
+
     func parser(_ parser: XMLParser, didStartElement elementName: String,
                 namespaceURI: String?, qualifiedName qName: String?,
                 attributes attributeDict: [String : String] = [:]) {
-        currentElement = elementName
-        switch elementName {
+        currentElement = Self.localName(elementName)
+        switch currentElement {
         case "response":
             currentHref = ""
             currentSize = ""
@@ -270,7 +307,7 @@ private class MultistatusParser: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didEndElement elementName: String,
                 namespaceURI: String?, qualifiedName qName: String?) {
-        switch elementName {
+        switch Self.localName(elementName) {
         case "href":
             inHref = false
         case "getcontentlength":

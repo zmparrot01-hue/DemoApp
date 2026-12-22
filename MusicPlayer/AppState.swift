@@ -41,6 +41,10 @@ class AppState: ObservableObject {
     @Published var webdavLoadingCategoryId: UUID? = nil
     @Published var webdavLoadProgress: Double = 0
     @Published var webdavError: String = ""
+    /// 每个 WebDAV 分类最近一次连接/加载结果（UI 上直接可见）
+    @Published var webdavMessages: [UUID: String] = [:]
+    /// 封面缓存更新版本号，用于驱动 SwiftUI 刷新
+    @Published var artworkVersion: Int = 0
 
     /// remoteURL -> 本地缓存文件路径
     var webdavCacheMap: [String: String] = [:]
@@ -53,7 +57,10 @@ class AppState: ObservableObject {
     private var stopTimer: AnyCancellable?
     private var volumeObservation: NSKeyValueObservation?
     private var categoryGateSink: AnyCancellable?
+    private var lanServerCancellable: AnyCancellable?
     private var artworkCache: [String: UIImage] = [:]
+    private var pendingArtwork: [UUID: UIImage] = [:]
+    private var missingArtwork: Set<UUID> = []
 
     private let saveKey = "music_player_state_v2"
     private let importedDir: URL = {
@@ -76,6 +83,11 @@ class AppState: ObservableObject {
         setupStopTimer()
         setupLANServer()
         setupCategoryGate()
+        // LANServer 是独立的 ObservableObject，必须把它的变化转发给 AppState，
+        // 否则上传页读不到 isRunning/isStarting 的更新，按钮看起来像卡住几分钟
+        lanServerCancellable = lanServer.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
     }
 
     private func setupAudioSession() {
@@ -152,6 +164,7 @@ class AppState: ObservableObject {
                     let cat = Category(name: trimmed, source: .webdav, webdav: config)
                     self.categories.append(cat)
                     self.save()
+                    self.webdavMessages[cat.id] = "连接成功，正在加载目录音频…"
                     finish(true, cat.id, "连接成功，正在加载目录音频…")
                     self.loadWebDAVCategory(cat.id)
                 case .failure(let err):
@@ -205,9 +218,11 @@ class AppState: ObservableObject {
                     self.categories[idx].name = trimmed
                     self.categories[idx].webdav = config
                     self.save()
+                    self.webdavMessages[id] = "保存成功，正在重新加载目录音频…"
                     finish(true, "保存成功，正在重新加载目录音频…")
                     self.loadWebDAVCategory(id)
                 case .failure(let err):
+                    self.webdavMessages[id] = "连接失败：\(err.localizedDescription)"
                     finish(false, err.localizedDescription)
                 }
             }
@@ -226,6 +241,7 @@ class AppState: ObservableObject {
         webdavLoadingCategoryId = id
         webdavLoadProgress = 0
         webdavError = ""
+        webdavMessages[id] = "正在连接 WebDAV 并扫描目录…"
 
         WebDAVService.listAudioFiles(config: config) { [weak self] result in
             DispatchQueue.main.async {
@@ -234,6 +250,7 @@ class AppState: ObservableObject {
                 switch result {
                 case .failure(let err):
                     self.webdavError = err.localizedDescription
+                    self.webdavMessages[id] = "加载失败：\(err.localizedDescription)"
                     self.toastMessage = "WebDAV 加载失败：\(err.localizedDescription)"
                 case .success(let items):
                     guard let idx = self.categories.firstIndex(where: { $0.id == id }) else { return }
@@ -256,6 +273,7 @@ class AppState: ObservableObject {
                     }
                     self.categories[idx].songs = newSongs
                     self.save()
+                    self.webdavMessages[id] = "连接成功 · 找到 \(newSongs.count) 首音频"
                     self.toastMessage = "已加载 \(newSongs.count) 首网络音频"
                 }
             }
@@ -354,18 +372,13 @@ class AppState: ObservableObject {
                 title = v
             } else if item.commonKey == .commonKeyArtist, let v = item.value as? String, !v.isEmpty {
                 artist = v
-            } else if item.commonKey == .commonKeyArtwork {
-                var img: UIImage?
-                if let data = item.value as? Data { img = UIImage(data: data) }
-                else if let data = item.value as? NSData { img = UIImage(data: data as Data) }
-                if let img = img {
-                    let artName = "\(UUID().uuidString).jpg"
-                    if let jpg = img.jpegData(compressionQuality: 0.8) {
-                        try? jpg.write(to: artworkDir.appendingPathComponent(artName))
-                        artworkFile = artName
-                        artworkCache[artName] = img
-                    }
-                }
+            }
+        }
+        if let img = artworkImage(from: asset), let jpg = img.jpegData(compressionQuality: 0.85) {
+            let artName = "\(UUID().uuidString).jpg"
+            if (try? jpg.write(to: artworkDir.appendingPathComponent(artName))) != nil {
+                artworkFile = artName
+                artworkCache[artName] = img
             }
         }
 
@@ -393,15 +406,70 @@ class AppState: ObservableObject {
     }
 
     // MARK: - 封面
-    func artwork(for song: Song) -> UIImage? {
-        guard let f = song.artworkFile else { return nil }
-        if let cached = artworkCache[f] { return cached }
-        if let data = try? Data(contentsOf: artworkDir.appendingPathComponent(f)),
-           let img = UIImage(data: data) {
-            artworkCache[f] = img
-            return img
+    /// 从音频文件元数据中读取内嵌封面（兼容 Data / NSData）
+    private func artworkImage(from asset: AVAsset) -> UIImage? {
+        for item in asset.metadata where item.commonKey == .commonKeyArtwork {
+            var img: UIImage?
+            if let data = item.value as? Data { img = UIImage(data: data) }
+            else if let data = item.value as? NSData { img = UIImage(data: data as Data) }
+            if let img = img { return img }
         }
         return nil
+    }
+
+    func artwork(for song: Song) -> UIImage? {
+        if let pending = pendingArtwork[song.id] { return pending }
+        if missingArtwork.contains(song.id) { return nil }
+        if let f = song.artworkFile {
+            if let cached = artworkCache[f] { return cached }
+            if let data = try? Data(contentsOf: artworkDir.appendingPathComponent(f)),
+               let img = UIImage(data: data) {
+                artworkCache[f] = img
+                return img
+            }
+        }
+
+        // 旧数据没有封面字段、或封面缓存丢失时，直接从音频文件实时提取内嵌封面
+        var localURL: URL?
+        if let name = song.fileName {
+            let url = importedDir.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: url.path) { localURL = url }
+        }
+        if localURL == nil, let remote = song.remoteURL,
+           let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
+            localURL = URL(fileURLWithPath: cached)
+        }
+        guard let url = localURL else {
+            missingArtwork.insert(song.id)
+            return nil
+        }
+        guard let img = artworkImage(from: AVAsset(url: url)) else {
+            missingArtwork.insert(song.id)
+            return nil
+        }
+        pendingArtwork[song.id] = img
+
+        // 固化到磁盘缓存，避免每次进页面都重新解析
+        let artName = "\(UUID().uuidString).jpg"
+        if let jpg = img.jpegData(compressionQuality: 0.85),
+           (try? jpg.write(to: artworkDir.appendingPathComponent(artName))) != nil {
+            artworkCache[artName] = img
+            let songID = song.id
+            // 延迟回写，避免在 SwiftUI 视图更新期间修改 @Published 状态
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                for i in self.categories.indices {
+                    if let j = self.categories[i].songs.firstIndex(where: { $0.id == songID }) {
+                        self.categories[i].songs[j].artworkFile = artName
+                        break
+                    }
+                }
+                self.pendingArtwork[songID] = nil
+                self.save()
+                self.artworkVersion += 1
+            }
+        }
+        return img
     }
 
     // MARK: - 播放

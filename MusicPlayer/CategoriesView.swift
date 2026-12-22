@@ -79,6 +79,7 @@ struct CategoriesView: View {
                                 category: cat,
                                 isCurrent: state.currentCategoryId == cat.id,
                                 isLoading: state.webdavLoadingCategoryId == cat.id,
+                                status: cat.source == .webdav ? state.webdavMessages[cat.id] : nil,
                                 onTap: { enteredCategoryId = cat.id },
                                 onEdit: { editingCategory = cat },
                                 onReload: {
@@ -445,6 +446,18 @@ struct CategorySongsView: View {
                         Text("正在加载 WebDAV 目录…").font(.caption).foregroundStyle(Theme.sub)
                     }
                     .frame(maxWidth: .infinity).padding(.vertical, 20)
+                } else if isWebDAV, !state.webdavError.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.red)
+                        Text(state.webdavError).font(.caption).foregroundStyle(.white)
+                        Spacer()
+                        Button("重试") { state.reloadWebDAVCategory(categoryId) }
+                            .font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
+                    }
+                    .padding(12)
+                    .background(Theme.red.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal, 20)
                 }
 
                 ScrollView {
@@ -483,6 +496,10 @@ struct CategorySongsView: View {
                                     .font(.system(size: 40)).foregroundStyle(Theme.sub.opacity(0.6))
                                 Text(isWebDAV ? "目录中没有音频文件" : "该分类还没有音乐")
                                     .font(.subheadline).foregroundStyle(Theme.sub)
+                                if isWebDAV, let msg = state.webdavMessages[categoryId], !msg.isEmpty {
+                                    Text(msg).font(.caption).foregroundStyle(Theme.sub)
+                                        .multilineTextAlignment(.center)
+                                }
                                 if isWebDAV {
                                     Button("重新加载") { state.reloadWebDAVCategory(categoryId) }
                                         .font(.caption).foregroundStyle(Theme.accent)
@@ -529,6 +546,7 @@ private struct CategoryRow: View {
     let category: Category
     let isCurrent: Bool
     let isLoading: Bool
+    let status: String?
     let onTap: () -> Void
     let onEdit: () -> Void
     let onReload: () -> Void
@@ -556,6 +574,13 @@ private struct CategoryRow: View {
                         }
                         Text("\(category.songs.count) 首歌曲 · 点击查看列表")
                             .font(.caption).foregroundStyle(Theme.sub)
+                        if let status = status, !status.isEmpty {
+                            Text(status)
+                                .font(.caption2)
+                                .foregroundStyle(status.hasPrefix("连接成功") ? Theme.green
+                                                 : status.contains("失败") ? Theme.red : Theme.accent)
+                                .lineLimit(2)
+                        }
                     }
                     Spacer()
                     if isLoading {
