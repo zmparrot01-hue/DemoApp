@@ -115,22 +115,22 @@ struct SMBConfig: Codable, Equatable, Hashable {
         self.password = password
     }
 
-    /// 规范化共享内路径：去掉首尾斜杠，SMBClient 的 listDirectory 使用相对路径
+    /// 规范化共享内路径：去掉首尾分隔符，SMB 协议使用反斜杠 \（与 WebDAV 的 / 不同）
     var normalizedPath: String {
         var p = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        while p.hasPrefix("/") { p = String(p.dropFirst()) }
-        while p.hasSuffix("/") { p = String(p.dropLast()) }
-        return p
+        p = p.trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
+        return p.replacingOccurrences(of: "/", with: "\\")
     }
 
     var displayAddress: String {
         "\\\\\(host)\\\(share)\(path)"
     }
 
-    /// 远端资源唯一标识，作为 Song.remoteURL 与缓存 key
+    /// 远端资源唯一标识，作为 Song.remoteURL 与缓存 key（URL 形式统一用 /，与 SMB 底层路径分隔符无关）
     func remoteURLString(for filePath: String) -> String {
         let clean = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
+            .replacingOccurrences(of: "\\", with: "/")
         return "smb://\(host):\(port)/\(share)/\(clean)"
     }
 }

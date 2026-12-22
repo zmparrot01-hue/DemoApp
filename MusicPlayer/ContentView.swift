@@ -40,6 +40,9 @@ struct ContentView: View {
                let engine = state.videoEngine, !engine.isAudio {
                 state.closeVideoPlayer()
             }
+            // 手势关闭同样要恢复 App 全局竖屏
+            OrientationLock.shared.isVideoFullScreen = false
+            OrientationLock.shared.apply()
         }) {
             if let engine = state.videoEngine {
                 VideoPlayerView(engine: engine)

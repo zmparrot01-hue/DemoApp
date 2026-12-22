@@ -553,20 +553,19 @@ struct CategorySongsView: View {
                             .lineLimit(1)
                     }
                     Spacer()
-                    // 网络分类：「...」设置（列表/网格、排序）；进入目录自动刷新，无需手动刷新按钮
-                    if isRemote {
-                        Button { showSettings = true } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.title3).foregroundStyle(Theme.accent)
-                                .frame(width: 40, height: 40)
-                                .background(Theme.card).clipShape(Circle())
-                        }
-                    } else {
-                        // 本地分类保留选择（多选删除）
+                    // 本地分类保留选择（多选删除）
+                    if !isRemote {
                         Button { editing.toggle(); selected.removeAll() } label: {
                             Text(editing ? "完成" : "选择")
                                 .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.accent)
                         }
+                    }
+                    // 「...」显示设置（列表/网格、排序）——本地与网络分类一致
+                    Button { showSettings = true } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.title3).foregroundStyle(Theme.accent)
+                            .frame(width: 40, height: 40)
+                            .background(Theme.card).clipShape(Circle())
                     }
                     // 明确的关闭按钮：任何时候都能返回「媒体分类」主页
                     Button { closeSheet() } label: {
@@ -791,18 +790,23 @@ struct CategorySongsView: View {
     // MARK: - 网格单元
     private func folderGridCell(_ item: WebDAVItem) -> some View {
         Button { state.enterWebDAVFolder(categoryId, item: item) } label: {
+            // 与视频/音频卡片一致的简约卡片式：图片区 16:9、文件夹图标居中、无紫色背景
             VStack(spacing: 8) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 12).fill(Theme.accent.opacity(0.12))
-                    Image(systemName: "folder.fill").font(.system(size: 34)).foregroundStyle(Theme.accent)
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 44))
+                        .foregroundStyle(Theme.accent.opacity(0.85))
                 }
-                .frame(height: 84)
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16 / 9, contentMode: .fill)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .clipped()
+
                 Text(item.name).font(.caption.weight(.semibold)).foregroundStyle(.white)
                     .lineLimit(2).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .center)
             }
-            .padding(10)
-            .background(Theme.card2)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
     }
@@ -866,9 +870,14 @@ final class ThumbnailStore: ObservableObject {
     private var cache: [String: UIImage] = [:]
     private var inFlight: Set<String> = []
     private let lock = NSLock()
-    private let queue = DispatchQueue(label: "thumb.gen", qos: .utility, attributes: .concurrent)
+    /// 并发队列 + 信号量：最多 4 路并行生成，避免几十个视频同时解码争抢资源导致整体变慢
+    private let queue = DispatchQueue(label: "thumb.gen", qos: .userInitiated, attributes: .concurrent)
+    private let concurrency = DispatchSemaphore(value: 4)
 
-    /// 缩略图磁盘缓存目录（供 AppState 全局清理）
+    /// 卡片缩略图像素尺寸：网格卡片 16:9，按 @2x 约 360×203，避免生成过大图导致显示异常/内存浪费
+    private static let thumbPixelSize = CGSize(width: 360, height: 203)
+
+    /// 缩略图磁盘缓存目录（App 缓存目录，下次进入相同文件夹直接命中，不重复生成）
     static let thumbnailDir: URL = {
         let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("video_thumbnails", isDirectory: true)
@@ -876,11 +885,14 @@ final class ThumbnailStore: ObservableObject {
         return d
     }()
 
+    private func fileURL(for key: String) -> URL {
+        Self.thumbnailDir.appendingPathComponent(key + ".jpg")
+    }
+
     func image(for key: String) -> UIImage? {
         lock.lock(); defer { lock.unlock() }
         if let m = cache[key] { return m }
-        if let data = try? Data(contentsOf: Self.thumbnailDir.appendingPathComponent(key + ".jpg")),
-           let img = UIImage(data: data) {
+        if let data = try? Data(contentsOf: fileURL(for: key)), let img = UIImage(data: data) {
             cache[key] = img
             return img
         }
@@ -888,20 +900,30 @@ final class ThumbnailStore: ObservableObject {
     }
 
     func generate(key: String, source: (url: URL, headers: [String: String])) {
+        // 磁盘/内存已有缓存则直接跳过（下次进入同一文件夹不会重复生成）
+        if image(for: key) != nil { return }
         lock.lock()
-        let already = inFlight.contains(key) || cache[key] != nil
-        if already { lock.unlock(); return }
+        if inFlight.contains(key) { lock.unlock(); return }
         inFlight.insert(key)
         lock.unlock()
 
         queue.async {
+            self.concurrency.wait()
+            defer { self.concurrency.signal() }
+
+            // 二次检查：等待期间其它任务可能已生成
+            if self.image(for: key) != nil {
+                DispatchQueue.main.async { self.lock.lock(); self.inFlight.remove(key); self.lock.unlock() }
+                return
+            }
+
             let options: [String: Any] = source.headers.isEmpty
                 ? [:]
                 : ["AVURLAssetHTTPHeaderFieldsKey": source.headers]
             let asset = AVURLAsset(url: source.url, options: options)
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = CGSize(width: 640, height: 640)
+            gen.maximumSize = Self.thumbPixelSize
             // 关键帧容错：允许较大时间容差，避免精确解码导致网络视频生成极慢
             gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
             gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
@@ -923,8 +945,8 @@ final class ThumbnailStore: ObservableObject {
                 }
             }
             let result = img
-            if let result = result, let data = result.jpegData(compressionQuality: 0.82) {
-                try? data.write(to: Self.thumbnailDir.appendingPathComponent(key + ".jpg"))
+            if let result = result, let data = result.jpegData(compressionQuality: 0.8) {
+                try? data.write(to: self.fileURL(for: key))
             }
             DispatchQueue.main.async {
                 self.lock.lock()

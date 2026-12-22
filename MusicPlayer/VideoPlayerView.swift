@@ -85,6 +85,8 @@ struct VideoPlayerView: View {
         }
         .statusBar(hidden: true)
         .onAppear {
+            // 进入视频页：临时允许横屏（App 其他界面始终锁定竖屏）
+            OrientationLock.shared.isVideoFullScreen = true
             scheduleHideControls()
             applyOrientation(engine.orientation)
         }
@@ -441,6 +443,9 @@ struct VideoPlayerView: View {
 
     private func close() {
         hideTimer?.invalidate()
+        // 退出视频页：恢复 App 全局竖屏
+        OrientationLock.shared.isVideoFullScreen = false
+        OrientationLock.shared.apply()
         state.backToSourceList()
     }
 }

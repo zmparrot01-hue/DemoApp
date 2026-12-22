@@ -455,9 +455,10 @@ class AppState: ObservableObject {
         var cfg = base
         let stack = webdavPathStacks[id] ?? []
         guard !stack.isEmpty else { return cfg }
-        var p = cfg.path
-        if !p.hasSuffix("/") { p += "/" }
-        cfg.path = p + stack.joined(separator: "/")
+        // SMB 路径分隔符为反斜杠 \（与 WebDAV 的 / 不同）
+        var p = cfg.path.replacingOccurrences(of: "/", with: "\\")
+        if !p.hasSuffix("\\") { p += "\\" }
+        cfg.path = p + stack.joined(separator: "\\")
         return cfg
     }
 
@@ -610,8 +611,16 @@ class AppState: ObservableObject {
     /// 绝不再用「base + 目录名」二次拼接 —— 那是多级目录路径错乱的根源。
     func enterWebDAVFolder(_ id: UUID, item: WebDAVItem) {
         guard item.isDirectory else { return }
-        guard let cat = categories.first(where: { $0.id == id }),
-              let baseConfig = cat.webdav else { return }
+        guard let cat = categories.first(where: { $0.id == id }) else { return }
+        // SMB：目录名压入路径栈，由 smbConfigAtCurrentPath 用 \ 拼接出真实路径
+        if cat.source == .smb {
+            var stack = webdavPathStacks[id] ?? []
+            stack.append(item.name)
+            webdavPathStacks[id] = stack
+            reloadWebDAVCategory(id)
+            return
+        }
+        guard let baseConfig = cat.webdav else { return }
         // 优先用固化绝对 URL；旧数据没有该字段时才回退到基于当前目录的解析
         let childURL: URL?
         if !item.absoluteURL.isEmpty {
@@ -657,9 +666,10 @@ class AppState: ObservableObject {
         else { return "" }
         let stack = webdavPathStacks[id] ?? []
         guard !stack.isEmpty else { return basePath }
-        var p = basePath
-        if !p.hasSuffix("/") { p += "/" }
-        return p + stack.joined(separator: "/")
+        let sep = cat.source == .smb ? "\\" : "/"
+        var p = cat.source == .smb ? basePath.replacingOccurrences(of: "/", with: "\\") : basePath
+        if !p.hasSuffix(sep) { p += sep }
+        return p + stack.joined(separator: sep)
     }
 
     /// 删除分类：仅当分类下没有音乐时允许

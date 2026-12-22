@@ -85,10 +85,11 @@ class SMBApiService {
                 let files = try await client.listDirectory(path: path)
                 try? await client.logoff()
 
-                let base = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                // SMB 协议路径分隔符为反斜杠 \（与 WebDAV 的 / 不同）
+                let base = path.trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
                 var items: [WebDAVItem] = []
                 for f in files where !f.name.hasPrefix(".") && f.name != "." && f.name != ".." {
-                    let rel = base.isEmpty ? f.name : "\(base)/\(f.name)"
+                    let rel = base.isEmpty ? f.name : "\(base)\\\(f.name)"
                     let isDir = f.isDirectory
                     if !isDir && !Song.isMediaFile(f.name) { continue }
                     items.append(WebDAVItem(name: f.name, href: rel,
@@ -102,11 +103,31 @@ class SMBApiService {
         }
     }
 
+    /// 把 href 解析为 SMB 共享内相对路径（用 \ 分隔）。
+    /// - 完整 URL：smb://host:port/share/电影/片.mkv → 电影\片.mkv
+    /// - 相对路径：电影\片.mkv → 原样规范化
+    private static func smbRelativePath(from href: String, share: String) -> String {
+        var s = href.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasPrefix("smb://"), let url = URL(string: s) {
+            // 取 URL 的 path 部分，去掉开头的 /
+            s = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            // 若第一段是共享名则去掉
+            let parts = s.split(separator: "/").map(String.init)
+            if let first = parts.first, first == share {
+                s = parts.dropFirst().joined(separator: "/")
+            }
+        }
+        // 统一转换为反斜杠并去掉首尾分隔符
+        return s.replacingOccurrences(of: "/", with: "\\")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\\"))
+    }
+
     // MARK: - 下载文件到本地缓存
     static func download(item: WebDAVItem, config: SMBConfig,
                          progress: @escaping (Double) -> Void,
                          completion: @escaping (Result<URL, Error>) -> Void) {
-        let rel = item.href.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        // href 可能是完整 smb:// URL（播放时）或共享内相对路径（列目录时），统一转成 SMB 相对路径
+        let rel = smbRelativePath(from: item.href, share: config.share)
         Task {
             let client = SMBClient(host: config.host, port: config.port)
             do {
