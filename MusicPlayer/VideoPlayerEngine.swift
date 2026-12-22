@@ -19,6 +19,8 @@ enum VideoOrientation: String {
 
 /// 视频播放引擎（每个视频页一个实例）
 class VideoPlayerEngine: ObservableObject {
+    /// 引擎唯一标识：切换媒体时用于强制重建视频页/渲染容器，避免旧视图复用导致新引擎画面不显示
+    let id = UUID()
     @Published var isPlaying: Bool = false
     /// 静音状态：视频默认静音，音频默认不静音；点击喇叭图标切换
     @Published var isMuted: Bool = true

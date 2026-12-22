@@ -44,6 +44,9 @@ struct ContentView: View {
             if let engine = state.videoEngine {
                 VideoPlayerView(engine: engine)
                     .environmentObject(state)
+                    // 引擎实例变化时强制重建整页，保证 VideoRenderContainer 重新 attach 新引擎。
+                    // 否则「下一部/上一部」切换后旧视图被复用，新引擎画面无法显示。
+                    .id(engine.id)
             } else {
                 ZStack {
                     Theme.bg.ignoresSafeArea()

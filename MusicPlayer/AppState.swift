@@ -41,6 +41,9 @@ class AppState: ObservableObject {
     @Published var enteredCategoryId: UUID? = nil
     /// 播放来源分类：从哪个分类的媒体列表点了播放，返回时回到该列表
     @Published var playbackSourceCategoryId: UUID? = nil
+    /// 当前播放队列：进入分类列表点播时固化的「按当前排序方式排序后」的列表。
+    /// 下一部/上一部严格按此顺序跳转，与用户看到的列表顺序一致。
+    @Published var playbackQueue: [Song] = []
 
     // WebDAV / SMB 网络资源库
     @Published var webdavLoadingCategoryId: UUID? = nil
@@ -662,7 +665,8 @@ class AppState: ObservableObject {
     /// 删除分类：仅当分类下没有音乐时允许
     func deleteCategory(_ id: UUID) -> Bool {
         guard let cat = categories.first(where: { $0.id == id }) else { return false }
-        if !cat.songs.isEmpty {
+        // 仅本机（本地）分类需要校验是否为空；WebDAV / SMB 网络分类可直接删除（服务器端文件不受影响）
+        if cat.source == .local && !cat.songs.isEmpty {
             toastMessage = "「\(cat.name)」下还有 \(cat.songs.count) 个媒体文件，请先删除"
             return false
         }
@@ -900,9 +904,13 @@ class AppState: ObservableObject {
     }
 
     // MARK: - 播放
-    /// 从媒体列表点播：记录来源分类，并自动跳转到对应播放界面
-    func playFromList(_ song: Song, categoryId: UUID) {
+    /// 从媒体列表点播：记录来源分类，并固化当前（已排序）列表为播放队列
+    /// - queue: 用户在列表里看到的排序后顺序，下一部/上一部严格按此跳转
+    func playFromList(_ song: Song, categoryId: UUID, queue: [Song]? = nil) {
         playbackSourceCategoryId = categoryId
+        // 固化播放队列：优先用列表传入的排序结果；否则退回分类原始列表
+        playbackQueue = queue ?? (categories.first { $0.id == categoryId }?.songs ?? [])
+        if playbackQueue.isEmpty { playbackQueue = [song] }
         // 统一关闭媒体列表 sheet，避免 sheet 与全屏播放页同时呈现产生冲突；
         // 返回时再按来源分类重新打开列表。
         enteredCategoryId = nil
@@ -920,8 +928,11 @@ class AppState: ObservableObject {
     }
 
     func play(_ song: Song) {
-        // 切换媒体时先停掉上一条
-        stopPlayback(silent: true)
+        // 切换媒体时先停掉上一条。
+        // 关键：视频→视频切换时保留全屏层（showVideoPlayer 保持 true），
+        // 否则 fullScreenCover 会被 dismiss 并触发 onDismiss，误杀刚创建的新引擎，导致「下一部/上一部无法加载视频」。
+        let keepVideoScreen = song.isVideo && showVideoPlayer
+        stopPlayback(silent: true, keepVideoScreen: keepVideoScreen)
         currentSong = song
         playedSeconds = 0
         progress = 0
@@ -1141,14 +1152,47 @@ class AppState: ObservableObject {
         updateNowPlayingInfo()
     }
 
-    func stopPlayback(silent: Bool = false) {
+    /// 清理 App 内缓存：视频缩略图 + 网络媒体下载缓存（SMB/WebDAV 缓存文件）。
+    /// 不影响本地导入的原文件与音频封面（用户媒体数据）。
+    func clearMediaCache() {
+        // 1) 缩略图（内存 + 磁盘）
+        ThumbnailStore.shared.clearAll()
+
+        // 2) 网络媒体下载缓存文件（webdavCacheMap 指向的本地缓存 + smbcache 目录）
+        var removed = 0
+        for (_, path) in webdavCacheMap {
+            if FileManager.default.fileExists(atPath: path) {
+                try? FileManager.default.removeItem(atPath: path)
+                removed += 1
+            }
+        }
+        webdavCacheMap.removeAll()
+
+        let smbDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("smbcache", isDirectory: true)
+        if let files = try? FileManager.default.contentsOfDirectory(at: smbDir, includingPropertiesForKeys: nil) {
+            for f in files {
+                try? FileManager.default.removeItem(at: f)
+                removed += 1
+            }
+        }
+
+        save()
+        toastMessage = "已清除视频缩略图与 \(removed) 个缓存文件"
+    }
+
+    /// 停止播放
+    /// - keepVideoScreen: 切换媒体时保留视频全屏层不 dismiss（避免 fullScreenCover 的 onDismiss 误杀新引擎）
+    func stopPlayback(silent: Bool = false, keepVideoScreen: Bool = false) {
         player?.stop()
         player = nil
         videoEngine?.detach()
         videoEngine = nil
         // 清掉上一次音频渲染层，避免多个 FSPlayer 视图叠加
         audioRenderHost?.subviews.forEach { $0.removeFromSuperview() }
-        showVideoPlayer = false
+        if !keepVideoScreen {
+            showVideoPlayer = false
+        }
         isPlaying = false
         playedSeconds = 0
         progress = 0
@@ -1164,8 +1208,13 @@ class AppState: ObservableObject {
         stopPlayback()
     }
 
+    /// 当前播放队列：优先使用从列表点播时固化的排序列表，没有则用全部媒体
+    private var activeQueue: [Song] {
+        playbackQueue.isEmpty ? allSongs : playbackQueue
+    }
+
     func playNext(auto: Bool = false) {
-        let songs = allSongs
+        let songs = activeQueue
         guard !songs.isEmpty else { return }
         guard let cur = currentSong else { play(songs[0]); return }
 
@@ -1202,7 +1251,7 @@ class AppState: ObservableObject {
     }
 
     func playPrevious() {
-        let songs = allSongs
+        let songs = activeQueue
         guard !songs.isEmpty, let cur = currentSong else { return }
         let idx = songs.firstIndex { $0.id == cur.id } ?? 0
         play(songs[(idx - 1 + songs.count) % songs.count])

@@ -12,6 +12,7 @@ struct CategoriesView: View {
     @EnvironmentObject var state: AppState
     @State private var showNewCategory = false
     @State private var editingCategory: Category? = nil
+    @State private var showClearCacheConfirm = false
 
     private var enteredBinding: Binding<Bool> {
         Binding(
@@ -26,9 +27,16 @@ struct CategoriesView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     // 顶部
-                    HStack {
+                    HStack(spacing: 10) {
                         Text("媒体分类").font(.title2.bold()).foregroundStyle(.white)
                         Spacer()
+                        // 清理缓存（垃圾桶图标）：删除 App 内视频缩略图与网络媒体缓存文件
+                        Button { showClearCacheConfirm = true } label: {
+                            Image(systemName: "trash.circle")
+                                .font(.title2).foregroundStyle(Theme.sub)
+                                .frame(width: 34, height: 34)
+                                .background(Theme.card).clipShape(Circle())
+                        }
                         Button { showNewCategory = true } label: {
                             Label("新建分类", systemImage: "plus")
                                 .font(.caption.weight(.semibold)).foregroundStyle(.white)
@@ -104,6 +112,12 @@ struct CategoriesView: View {
         .sheet(isPresented: enteredBinding) {
             CategorySongsView(categoryId: state.enteredCategoryId ?? UUID())
                 .environmentObject(state)
+        }
+        .confirmationDialog("清理缓存", isPresented: $showClearCacheConfirm, titleVisibility: .visible) {
+            Button("清除缩略图与缓存文件", role: .destructive) { state.clearMediaCache() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除 App 内的视频缩略图与网络媒体缓存文件，不会删除本地导入的原文件。")
         }
     }
 
@@ -770,7 +784,7 @@ struct CategorySongsView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             if editing { toggleSelect(song.id) }
-            else { state.playFromList(song, categoryId: categoryId) }
+            else { state.playFromList(song, categoryId: categoryId, queue: sortedSongs) }
         }
     }
 
@@ -795,45 +809,43 @@ struct CategorySongsView: View {
 
     private func songGridCell(_ song: Song) -> some View {
         let isCurrent = state.currentSong?.id == song.id
-        return VStack(spacing: 6) {
+        // 卡片式：图片铺满圆角卡片，无边框、无额外背景；文件名居中显示在下方（最多两行）
+        return VStack(spacing: 8) {
             ZStack(alignment: .bottomTrailing) {
                 if song.isVideo {
                     VideoThumbnail(song: song)
-                        .frame(height: 84)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                } else if let img = state.artwork(for: song) {
+                    Image(uiImage: img).resizable().scaledToFill()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                 } else {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 10).fill(Theme.card)
-                        if let img = state.artwork(for: song) {
-                            Image(uiImage: img).resizable().scaledToFill()
-                                .frame(height: 84).clipShape(RoundedRectangle(cornerRadius: 10))
-                        } else {
-                            Image(systemName: "music.note").font(.system(size: 30)).foregroundStyle(Theme.sub)
-                        }
+                        Rectangle().fill(Theme.card2)
+                        Image(systemName: "music.note").font(.system(size: 34)).foregroundStyle(Theme.sub)
                     }
-                    .frame(height: 84)
                 }
                 if song.isVideo {
-                    Image(systemName: "play.circle.fill").font(.title3).foregroundStyle(.white)
-                        .shadow(radius: 3).padding(6)
+                    Image(systemName: "play.circle.fill").font(.title2).foregroundStyle(.white)
+                        .shadow(radius: 3).padding(8)
                 }
             }
-            Text(song.title).font(.caption.weight(.semibold)).foregroundStyle(.white)
-                .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-            if isCurrent {
-                Text("正在播放").font(.caption2).foregroundStyle(Theme.green)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity)
+            .aspectRatio(16 / 9, contentMode: .fill)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .clipped()
+
+            VStack(spacing: 2) {
+                Text(song.title)
+                    .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                    .lineLimit(2).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                if isCurrent {
+                    Text("正在播放").font(.caption2).foregroundStyle(Theme.green)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .center)
         }
-        .padding(8)
-        .background(isCurrent ? Theme.accent.opacity(0.16) : Theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(isCurrent ? Theme.accent.opacity(0.5) : .clear, lineWidth: 1)
-        )
         .contentShape(Rectangle())
-        .onTapGesture { state.playFromList(song, categoryId: categoryId) }
+        .onTapGesture { state.playFromList(song, categoryId: categoryId, queue: sortedSongs) }
     }
 
     /// 关闭媒体列表，返回「媒体分类」主页；同时清空网络导航栈，下次进入从根目录开始
@@ -847,13 +859,17 @@ struct CategorySongsView: View {
     }
 }
 
-// MARK: - 视频缩略图共享缓存（内存 + 磁盘），滚动复用 cell 时不会丢失
-private final class VideoThumbnailStore: ObservableObject {
-    static let shared = VideoThumbnailStore()
+// MARK: - 视频缩略图共享缓存（内存 + 磁盘，按文件名匹配，生成后实时缓存）
+final class ThumbnailStore: ObservableObject {
+    static let shared = ThumbnailStore()
     @Published var version: Int = 0
     private var cache: [String: UIImage] = [:]
     private var inFlight: Set<String> = []
-    private let diskDir: URL = {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "thumb.gen", qos: .utility, attributes: .concurrent)
+
+    /// 缩略图磁盘缓存目录（供 AppState 全局清理）
+    static let thumbnailDir: URL = {
         let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("video_thumbnails", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
@@ -861,8 +877,9 @@ private final class VideoThumbnailStore: ObservableObject {
     }()
 
     func image(for key: String) -> UIImage? {
+        lock.lock(); defer { lock.unlock() }
         if let m = cache[key] { return m }
-        if let data = try? Data(contentsOf: diskDir.appendingPathComponent(key + ".jpg")),
+        if let data = try? Data(contentsOf: Self.thumbnailDir.appendingPathComponent(key + ".jpg")),
            let img = UIImage(data: data) {
             cache[key] = img
             return img
@@ -871,52 +888,83 @@ private final class VideoThumbnailStore: ObservableObject {
     }
 
     func generate(key: String, source: (url: URL, headers: [String: String])) {
-        guard !inFlight.contains(key), image(for: key) == nil else { return }
+        lock.lock()
+        let already = inFlight.contains(key) || cache[key] != nil
+        if already { lock.unlock(); return }
         inFlight.insert(key)
-        DispatchQueue.global(qos: .utility).async {
+        lock.unlock()
+
+        queue.async {
             let options: [String: Any] = source.headers.isEmpty
                 ? [:]
                 : ["AVURLAssetHTTPHeaderFieldsKey": source.headers]
             let asset = AVURLAsset(url: source.url, options: options)
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = CGSize(width: 320, height: 320)
-            // 尝试多个时间点：部分视频首帧/1s 处不是关键帧，取第一个成功生成的
-            let times: [CMTime] = [CMTime(seconds: 0.1, preferredTimescale: 600),
-                                   CMTime(seconds: 1, preferredTimescale: 600),
-                                   CMTime.zero]
-            var result: UIImage?
+            gen.maximumSize = CGSize(width: 640, height: 640)
+            // 关键帧容错：允许较大时间容差，避免精确解码导致网络视频生成极慢
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+
+            // 取「精彩部分」：优先取时长约 12% 处（避开片头黑帧），失败则 1s / 0s
+            var times: [CMTime] = []
+            let dur = asset.duration
+            if dur.isValid, dur.seconds > 3 {
+                let t = min(max(dur.seconds * 0.12, 1), 30)
+                times.append(CMTime(seconds: t, preferredTimescale: 600))
+            }
+            times.append(contentsOf: [CMTime(seconds: 1, preferredTimescale: 600), CMTime.zero])
+
+            var img: UIImage?
             for t in times {
                 if let cg = try? gen.copyCGImage(at: t, actualTime: nil) {
-                    result = UIImage(cgImage: cg)
+                    img = UIImage(cgImage: cg)
                     break
                 }
             }
-            let img = result
-            if let img = img, let data = img.jpegData(compressionQuality: 0.8) {
-                try? data.write(to: self.diskDir.appendingPathComponent(key + ".jpg"))
+            let result = img
+            if let result = result, let data = result.jpegData(compressionQuality: 0.82) {
+                try? data.write(to: Self.thumbnailDir.appendingPathComponent(key + ".jpg"))
             }
             DispatchQueue.main.async {
+                self.lock.lock()
                 self.inFlight.remove(key)
-                if let img = img {
-                    self.cache[key] = img
-                    self.version += 1
-                }
+                if let result = result { self.cache[key] = result }
+                self.lock.unlock()
+                if result != nil { self.version += 1 }
             }
         }
     }
+
+    /// 清空全部缩略图（内存 + 磁盘）
+    func clearAll() {
+        lock.lock()
+        cache.removeAll()
+        inFlight.removeAll()
+        lock.unlock()
+        if let files = try? FileManager.default.contentsOfDirectory(at: Self.thumbnailDir, includingPropertiesForKeys: nil) {
+            for f in files { try? FileManager.default.removeItem(at: f) }
+        }
+        DispatchQueue.main.async { self.version += 1 }
+    }
 }
 
-// MARK: - 视频缩略图（仅视频文件显示首帧；非视频文件使用音乐封面，不显示视频缩略图）
+// MARK: - 视频缩略图（按文件名匹配缓存，取视频精彩部分高清帧）
 private struct VideoThumbnail: View {
     @EnvironmentObject var state: AppState
-    @ObservedObject private var store = VideoThumbnailStore.shared
+    @ObservedObject private var store = ThumbnailStore.shared
     let song: Song
 
-    /// 缓存 key：远端 URL 优先，其次本地文件名，最后歌曲 id
+    /// 缓存 key：以文件名称为准（不含路径），同名文件复用同一张缩略图，改名即失效自动重新生成
     private var cacheKey: String {
-        let raw = song.remoteURL ?? song.fileName ?? song.id.uuidString
-        return raw.utf8.map { String(format: "%02x", $0) }.joined()
+        let name = thumbnailFileName
+        return name.utf8.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private var thumbnailFileName: String {
+        if let f = song.fileName { return (f as NSString).lastPathComponent }
+        if let r = song.remoteURL { return (r as NSString).lastPathComponent }
+        return song.title
     }
 
     var body: some View {
@@ -927,8 +975,9 @@ private struct VideoThumbnail: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
             } else {
+                // 生成中/无源：纯色占位，无边框
                 Rectangle().fill(Theme.card2)
-                Image(systemName: "video.fill").font(.title3).foregroundStyle(Theme.accent.opacity(0.7))
+                Image(systemName: "video.fill").font(.title2).foregroundStyle(Theme.accent.opacity(0.6))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1011,10 +1060,11 @@ private struct CategoryRow: View {
                     .frame(width: 32, height: 32)
                     .background(Theme.accent.opacity(0.1)).clipShape(Circle())
             }
-            // 删除（空分类才可删）
+            // 删除（本地分类需为空才可删；网络分类可直接删）
             Button(action: onDelete) {
                 Image(systemName: "trash")
-                    .font(.subheadline).foregroundStyle(category.songs.isEmpty ? Theme.red : Theme.sub.opacity(0.5))
+                    .font(.subheadline)
+                    .foregroundStyle(category.source == .local && !category.songs.isEmpty ? Theme.sub.opacity(0.5) : Theme.red)
                     .frame(width: 32, height: 32)
                     .background(Color.red.opacity(0.1)).clipShape(Circle())
             }
