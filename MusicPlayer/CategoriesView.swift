@@ -79,7 +79,7 @@ struct CategoriesView: View {
                                 isCurrent: state.currentCategoryId == cat.id,
                                 isLoading: state.webdavLoadingCategoryId == cat.id,
                                 status: (cat.source == .webdav || cat.source == .smb) ? state.webdavMessages[cat.id] : nil,
-                                onTap: { state.enteredCategoryId = cat.id },
+                                onTap: { state.openCategory(cat.id) },
                                 onEdit: { editingCategory = cat },
                                 onReload: {
                                     if cat.source == .webdav || cat.source == .smb { state.reloadWebDAVCategory(cat.id) }
@@ -509,28 +509,22 @@ struct CategorySongsView: View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    Button {
-                        if isRemote && inSubfolder {
-                            state.goUpWebDAVFolder(categoryId)
-                        } else {
-                            dismiss()
-                        }
-                    } label: {
-                        HStack(spacing: 2) {
-                            Image(systemName: "chevron.left")
-                                .font(.title3.weight(.semibold)).foregroundStyle(.white)
-                            if isRemote && inSubfolder {
+                HStack(spacing: 10) {
+                    // 返回上一级（网络子目录时）—— 始终可视化，不再依赖手势
+                    if isRemote && inSubfolder {
+                        Button { state.goUpWebDAVFolder(categoryId) } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "chevron.left")
+                                    .font(.title3.weight(.semibold)).foregroundStyle(.white)
                                 Text("上一级").font(.caption).foregroundStyle(.white)
                             }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .background(Theme.card).clipShape(Capsule())
                         }
-                        .frame(minWidth: 36, minHeight: 36)
-                        .background(Theme.card).clipShape(Capsule())
-                        .padding(.leading, isRemote && inSubfolder ? -8 : 0)
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(category?.name ?? "分类").font(.title3.bold()).foregroundStyle(.white)
-                        Text(isRemote ? "\(songs.count) 首 · \(state.webdavPathText(categoryId))"
+                        Text(isRemote ? "\(songs.count) 个文件 · \(state.webdavPathText(categoryId))"
                                       : "\(songs.count) 首歌曲")
                             .font(.caption).foregroundStyle(Theme.sub)
                             .lineLimit(1)
@@ -540,7 +534,7 @@ struct CategorySongsView: View {
                         Button { state.reloadWebDAVCategory(categoryId) } label: {
                             Image(systemName: "arrow.clockwise")
                                 .font(.title3).foregroundStyle(Theme.accent)
-                                .frame(width: 36, height: 36)
+                                .frame(width: 40, height: 40)
                                 .background(Theme.card).clipShape(Circle())
                         }
                     }
@@ -548,8 +542,15 @@ struct CategorySongsView: View {
                         Text(editing ? "完成" : "选择")
                             .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.accent)
                     }
+                    // 明确的关闭按钮：任何时候都能返回「媒体分类」主页
+                    Button { closeSheet() } label: {
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .background(Theme.card).clipShape(Circle())
+                    }
                 }
-                .padding(.horizontal, 20).padding(.vertical, 12)
+                .padding(.horizontal, 16).padding(.vertical, 12)
 
                 if isLoading {
                     VStack(spacing: 10) {
@@ -695,6 +696,12 @@ struct CategorySongsView: View {
             }
         }
         .onAppear { if isRemote { state.reloadWebDAVCategory(categoryId) } }
+    }
+
+    /// 关闭媒体列表，返回「媒体分类」主页；同时清空网络导航栈，下次进入从根目录开始
+    private func closeSheet() {
+        state.closeCategory(categoryId)
+        withAnimation { state.enteredCategoryId = nil }
     }
 
     private func toggleSelect(_ id: UUID) {

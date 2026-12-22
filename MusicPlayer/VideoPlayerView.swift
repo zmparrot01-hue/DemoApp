@@ -2,7 +2,8 @@
 //  VideoPlayerView.swift
 //  MusicPlayer
 //
-//  视频播放界面：FSPlayer 渲染 + 控制条 + 在线字幕 + 横竖屏切换
+//  视频播放界面：全屏视频 + 浮动毛玻璃控件 + 在线字幕 + 横竖屏
+//  设计参考 SenPlayer：深色极简、居中文件名、细进度条、圆形"字"字幕按钮
 //
 
 import SwiftUI
@@ -29,101 +30,42 @@ struct VideoPlayerView: View {
                 .ignoresSafeArea()
                 .onTapGesture { toggleControls() }
 
-            // 首次缓冲提示（网络流边下边播，准备完成前FSPlayer画面为黑）
+            // 顶部 / 底部黑色渐变遮罩（提升控件对比度）
+            VStack {
+                LinearGradient(colors: [Color.black.opacity(0.65), Color.black.opacity(0)],
+                               start: .top, end: .bottom)
+                    .frame(height: 140)
+                Spacer()
+                LinearGradient(colors: [Color.black.opacity(0), Color.black.opacity(0.78)],
+                               start: .top, end: .bottom)
+                    .frame(height: 190)
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .opacity(showControls ? 1 : 0)
+
+            // 加载中（网络流边下边播：显示缓冲进度与实时速率）
             if !engine.isPrepared && engine.errorMessage.isEmpty {
-                VStack(spacing: 12) {
-                    ProgressView().tint(.white)
-                    Text("正在加载网络视频…").font(.caption).foregroundStyle(.white.opacity(0.85))
-                    if engine.bufferedSeconds > 0 {
-                        Text("已缓冲 \(Int(engine.bufferedSeconds)) 秒\(engine.loadSpeedText.isEmpty ? "" : " · 速率 \(engine.loadSpeedText)")")
-                            .font(.caption2).foregroundStyle(.white.opacity(0.65))
-                    }
-                }
-                .padding(.horizontal, 24).padding(.vertical, 18)
-                .background(Color.black.opacity(0.55)).clipShape(RoundedRectangle(cornerRadius: 14))
+                loadingView
             }
 
-            // 顶部栏
+            // 顶部栏：居中文件名 + 右上圆形关闭
             VStack {
-                HStack(spacing: 14) {
-                    Button { close() } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.title2.weight(.semibold)).foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
-                            .background(Color.black.opacity(0.45)).clipShape(Circle())
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(engine.mediaTitle).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text("慕音 · 视频播放").font(.caption2).foregroundStyle(.white.opacity(0.7))
-                    }
-                    Spacer()
-                    // 字幕按钮
-                    Button { showSubtitlePanel.toggle() } label: {
-                        Image(systemName: engine.subtitleActive ? "captions.bubble.fill" : "captions.bubble")
-                            .font(.title3).foregroundStyle(engine.subtitleActive ? Theme.accent : .white)
-                            .frame(width: 40, height: 40)
-                            .background(Color.black.opacity(0.45)).clipShape(Circle())
-                    }
-                    // 横竖屏按钮
-                    Button { cycleOrientation() } label: {
-                        Image(systemName: orientationIcon)
-                            .font(.title3).foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
-                            .background(Color.black.opacity(0.45)).clipShape(Circle())
-                    }
-                }
-                .padding(.horizontal, 16).padding(.top, 8)
-                .opacity(showControls ? 1 : 0)
+                topBar
+                    .opacity(showControls ? 1 : 0)
                 Spacer()
             }
 
-            // 底部控制条
-            VStack(spacing: 10) {
-                HStack(spacing: 16) {
-                    Text(Song.formatTime(engine.currentTime)).monospacedDigit()
-                        .font(.caption).foregroundStyle(.white)
-                    Slider(value: Binding(
-                        get: { engine.duration > 0 ? engine.currentTime / engine.duration : 0 },
-                        set: { engine.seek(to: $0 * engine.duration) }
-                    ), in: 0...1)
-                    .tint(Theme.accent)
-                    Text(Song.formatTime(engine.duration)).monospacedDigit()
-                        .font(.caption).foregroundStyle(.white)
-                }
-                HStack(spacing: 30) {
-                    Button { engine.seek(to: max(0, engine.currentTime - 10)) } label: {
-                        Image(systemName: "gobackward.10").font(.title2).foregroundStyle(.white)
-                    }
-                    Button { engine.togglePlay() } label: {
-                        Image(systemName: engine.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                            .font(.system(size: 48)).foregroundStyle(.white)
-                    }
-                    Button { engine.seek(to: min(engine.duration, engine.currentTime + 10)) } label: {
-                        Image(systemName: "goforward.10").font(.title2).foregroundStyle(.white)
-                    }
-                    Button { state.playNext() } label: {
-                        Image(systemName: "forward.end.fill").font(.title2).foregroundStyle(.white)
-                    }
-                }
-                if engine.subtitleActive && !engine.currentSubtitleName.isEmpty {
-                    Text("字幕：\(engine.currentSubtitleName)")
-                        .font(.caption2).foregroundStyle(Theme.accent).lineLimit(1)
-                }
+            // 底部控制条：细进度条 + 时间 + 控制行
+            VStack {
+                Spacer()
+                bottomBar
+                    .opacity(showControls ? 1 : 0)
             }
-            .padding(.horizontal, 20).padding(.bottom, 24)
-            .opacity(showControls ? 1 : 0)
 
             // 错误提示
             if !engine.errorMessage.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill").font(.title).foregroundStyle(Theme.red)
-                    Text(engine.errorMessage).font(.subheadline).foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                    Button("返回") { close() }.foregroundStyle(Theme.accent)
-                }
-                .padding(20).background(Color.black.opacity(0.8)).clipShape(RoundedRectangle(cornerRadius: 16))
-                .padding(.horizontal, 40)
+                errorOverlay
             }
 
             // 字幕面板
@@ -132,14 +74,219 @@ struct VideoPlayerView: View {
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
+        .statusBar(hidden: true)
         .onAppear {
             scheduleHideControls()
-            // 根据视频原始比例自动选择横竖屏
             applyOrientation(engine.orientation)
         }
         .onChange(of: engine.naturalSize) { _ in
             if engine.orientation == .auto { applyOrientation(.auto) }
         }
+    }
+
+    // MARK: - 加载中
+    private var loadingView: some View {
+        VStack(spacing: 14) {
+            ProgressView().tint(.white).scaleEffect(1.1)
+            Text("正在加载…").font(.subheadline.weight(.medium)).foregroundStyle(.white.opacity(0.9))
+            if engine.bufferedSeconds > 0 {
+                Text("已缓冲 \(Int(engine.bufferedSeconds)) 秒")
+                    .font(.caption).foregroundStyle(.white.opacity(0.7))
+            }
+            if !engine.loadSpeedText.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.down.circle.fill").font(.caption2)
+                    Text("下载速率 \(engine.loadSpeedText)")
+                        .font(.caption.monospacedDigit())
+                }
+                .foregroundStyle(Theme.accent)
+            }
+        }
+        .padding(.horizontal, 26).padding(.vertical, 20)
+        .background(.ultraThinMaterial)
+        .environment(\.colorScheme, .dark)
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.12), lineWidth: 0.5))
+    }
+
+    // MARK: - 顶部栏
+    private var topBar: some View {
+        HStack(alignment: .top, spacing: 12) {
+            // 左侧占位，保证文件名真正居中
+            HStack(spacing: 8) {
+                glassButton(systemImage: orientationIcon, size: 30) { cycleOrientation() }
+            }
+            .frame(minWidth: 44)
+
+            // 居中文件名（单行截断）
+            VStack(spacing: 3) {
+                Text(engine.mediaTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(isLandscape ? "视频播放" : "慕音 · 视频")
+                    .font(.caption2).foregroundStyle(.white.opacity(0.6))
+            }
+            .frame(maxWidth: .infinity)
+
+            // 右上圆形关闭 X
+            glassButton(systemImage: "xmark", size: 34) { close() }
+            .frame(minWidth: 44)
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, max(8, topSafeInset))
+    }
+
+    // MARK: - 底部控制条
+    private var bottomBar: some View {
+        VStack(spacing: 16) {
+            // 细进度条 + 时间
+            HStack(spacing: 12) {
+                Text(Song.formatTime(engine.currentTime))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.9))
+                    .frame(minWidth: 44, alignment: .trailing)
+                progressBar
+                Text(Song.formatTime(engine.duration))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.9))
+                    .frame(minWidth: 44, alignment: .leading)
+            }
+
+            // 控制行：上一集 / 大播放 / 下一集 / 字
+            HStack(alignment: .center, spacing: 0) {
+                Spacer()
+                controlButton(systemImage: "backward.end.fill", size: 26) { state.playPrevious() }
+                    .frame(width: 64, height: 64)
+
+                Spacer()
+                playPauseButton
+                    .frame(width: 76, height: 76)
+
+                Spacer()
+                controlButton(systemImage: "forward.end.fill", size: 26) { state.playNext() }
+                    .frame(width: 64, height: 64)
+
+                Spacer()
+                subtitleButton
+                    .frame(width: 64, height: 64)
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, max(22, bottomSafeInset))
+    }
+
+    // 大播放/暂停按钮
+    private var playPauseButton: some View {
+        Button { engine.togglePlay() } label: {
+            ZStack {
+                Circle().fill(.ultraThinMaterial)
+                Circle().stroke(Color.white.opacity(0.28), lineWidth: 0.8)
+                Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .offset(x: engine.isPlaying ? 0 : 2)
+            }
+        }
+        .buttonStyle(.plain)
+        .environment(\.colorScheme, .dark)
+    }
+
+    // 圆形"字"字幕按钮
+    private var subtitleButton: some View {
+        Button { showSubtitlePanel.toggle() } label: {
+            ZStack {
+                Circle().fill(engine.subtitleActive ? Theme.accent.opacity(0.9) : .ultraThinMaterial)
+                Circle().stroke(Color.white.opacity(engine.subtitleActive ? 0.5 : 0.22), lineWidth: 0.8)
+                Text("字").font(.system(size: 20, weight: .semibold)).foregroundStyle(.white)
+            }
+        }
+        .buttonStyle(.plain)
+        .environment(\.colorScheme, .dark)
+    }
+
+    // 细进度条（可点击/拖动 seek）
+    private var progressBar: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let ratio = engine.duration > 0 ? min(max(engine.currentTime / engine.duration, 0), 1) : 0
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.28)).frame(height: 3)
+                Capsule().fill(Theme.accent).frame(width: w * ratio, height: 3)
+                // 缓冲轨道
+                if engine.duration > 0 && engine.bufferedSeconds > 0 {
+                    Capsule().fill(Color.white.opacity(0.18))
+                        .frame(width: w * min(engine.bufferedSeconds / engine.duration, 1), height: 3)
+                }
+                Circle().fill(.white).frame(width: 11, height: 11)
+                    .offset(x: w * ratio - 5.5)
+                    .shadow(radius: 2)
+            }
+            .frame(height: 24)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                let p = min(max(0, value.location.x / w), 1)
+                engine.seek(to: p * engine.duration)
+            })
+        }
+        .frame(height: 24)
+    }
+
+    // MARK: - 通用玻璃按钮
+    private func glassButton(systemImage: String, size: CGFloat, action: @escaping () -> Void) -> some View {
+        Button(action: action) label: {
+            ZStack {
+                Circle().fill(.ultraThinMaterial)
+                Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.8)
+                Image(systemName: systemImage).font(.system(size: size, weight: .semibold)).foregroundStyle(.white)
+            }
+            .frame(width: 44, height: 44)
+        }
+        .buttonStyle(.plain)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func controlButton(systemImage: String, size: CGFloat, action: @escaping () -> Void) -> some View {
+        Button(action: action) label: {
+            Image(systemName: systemImage).font(.system(size: size, weight: .semibold)).foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+        .frame(width: 52, height: 52)
+        .contentShape(Circle())
+    }
+
+    // MARK: - 安全区
+    private var topSafeInset: CGFloat {
+        (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first?.safeAreaInsets.top ?? 0
+    }
+    private var bottomSafeInset: CGFloat {
+        (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first?.safeAreaInsets.bottom ?? 0
+    }
+
+    // MARK: - 错误提示
+    private var errorOverlay: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 34)).foregroundStyle(.yellow)
+            Text(engine.errorMessage).font(.subheadline).foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 12) {
+                Button("返回列表") { close() }
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                    .padding(.horizontal, 18).padding(.vertical, 9)
+                    .background(.ultraThinMaterial).clipShape(Capsule())
+                Button("重试") {
+                    state.openVideoPlayerFromNowPlaying()
+                }
+                .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                .padding(.horizontal, 18).padding(.vertical, 9)
+                .background(Theme.accent).clipShape(Capsule())
+            }
+        }
+        .padding(24)
+        .background(.ultraThinMaterial)
+        .environment(\.colorScheme, .dark)
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .padding(.horizontal, 36)
     }
 
     // MARK: - 字幕面板
@@ -159,15 +306,13 @@ struct VideoPlayerView: View {
                 Button { engine.searchSubtitle(name: subtitleSearchText) } label: {
                     Text("搜索").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                         .padding(.horizontal, 14).padding(.vertical, 10)
-                        .background(Theme.gradient()).clipShape(RoundedRectangle(cornerRadius: 10))
+                        .background(Theme.accent).clipShape(RoundedRectangle(cornerRadius: 10))
                 }
             }
             if engine.subtitleLoading {
-                HStack { ProgressView().tint(Theme.accent); Text("正在匹配字幕…").font(.caption).foregroundStyle(Theme.sub) }
+                HStack { ProgressView().tint(Theme.accent); Text("正在匹配字幕…").font(.caption).foregroundStyle(.white.opacity(0.7)) }
             }
-            Button {
-                engine.hideSubtitle()
-            } label: {
+            Button { engine.hideSubtitle() } label: {
                 HStack {
                     Image(systemName: "eye.slash").foregroundStyle(.white)
                     Text("隐藏在线字幕").font(.subheadline).foregroundStyle(.white)
@@ -175,7 +320,6 @@ struct VideoPlayerView: View {
                 .frame(maxWidth: .infinity).padding(12)
                 .background(Theme.card).clipShape(RoundedRectangle(cornerRadius: 10))
             }
-
             ScrollView {
                 VStack(spacing: 8) {
                     ForEach(engine.subtitleCandidates) { item in
@@ -186,7 +330,7 @@ struct VideoPlayerView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.name).font(.caption.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
                                     Text(item.ext.uppercased() + " · " + item.languages.joined(separator: "/"))
-                                        .font(.caption2).foregroundStyle(Theme.sub)
+                                        .font(.caption2).foregroundStyle(.white.opacity(0.6))
                                 }
                                 Spacer()
                             }
@@ -196,7 +340,7 @@ struct VideoPlayerView: View {
                     }
                     if engine.subtitleCandidates.isEmpty && !engine.subtitleLoading {
                         Text("未匹配到在线字幕，可手动输入片名搜索")
-                            .font(.caption).foregroundStyle(Theme.sub).padding(.vertical, 20)
+                            .font(.caption).foregroundStyle(.white.opacity(0.6)).padding(.vertical, 20)
                     }
                 }
             }
@@ -204,8 +348,10 @@ struct VideoPlayerView: View {
         }
         .padding(16)
         .frame(width: min(360, UIScreen.main.bounds.width * 0.9))
-        .background(Color.black.opacity(0.92))
+        .background(.ultraThinMaterial)
+        .environment(\.colorScheme, .dark)
         .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.12), lineWidth: 0.5))
         .position(x: UIScreen.main.bounds.width - min(360, UIScreen.main.bounds.width * 0.9) / 2 - 8,
                   y: UIScreen.main.bounds.height / 2)
     }
@@ -237,7 +383,6 @@ struct VideoPlayerView: View {
         case .portrait: landscape = false
         case .landscape: landscape = true
         }
-        engine.setRotation(landscape ? 0 : 0)
         DispatchQueue.main.async {
             if #available(iOS 16.0, *) {
                 guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
@@ -245,7 +390,6 @@ struct VideoPlayerView: View {
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
                 scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
             } else {
-                // iOS 15 及以下：通过 KVC 切换方向（部署目标 16，仅作兼容兜底）
                 UIDevice.current.setValue(landscape ? UIInterfaceOrientation.landscapeRight.rawValue : UIInterfaceOrientation.portrait.rawValue,
                                           forKey: "orientation")
             }
@@ -254,19 +398,18 @@ struct VideoPlayerView: View {
 
     // MARK: - 控制条显隐
     private func toggleControls() {
-        withAnimation { showControls.toggle() }
+        withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
         if showControls { scheduleHideControls() }
     }
     private func scheduleHideControls() {
         hideTimer?.invalidate()
         hideTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { _ in
-            DispatchQueue.main.async { withAnimation { showControls = false } }
+            DispatchQueue.main.async { withAnimation(.easeInOut(duration: 0.2)) { showControls = false } }
         }
     }
 
     private func close() {
         hideTimer?.invalidate()
-        // 返回来源媒体列表（内部会关闭全屏、释放引擎、切回媒体分类并打开列表）
         state.backToSourceList()
     }
 }
@@ -278,7 +421,6 @@ struct VideoRenderContainer: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let view = UIView(frame: .zero)
         view.backgroundColor = .black
-        // 延迟到布局完成后 attach，保证渲染视图 frame 正确
         DispatchQueue.main.async {
             self.engine.attach(to: view)
         }
@@ -287,7 +429,5 @@ struct VideoRenderContainer: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {}
 
-    static func dismantleUIView(_ uiView: UIView, coordinator: ()) {
-        // 引擎生命周期由 VideoPlayerEngine.deinit / closeVideoPlayer 管理
-    }
+    static func dismantleUIView(_ uiView: UIView, coordinator: ()) {}
 }

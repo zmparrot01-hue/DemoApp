@@ -108,20 +108,27 @@ class VideoPlayerEngine: ObservableObject {
         a.prepareAndPlay()
     }
 
-    /// 采样 playableDuration 的增长，估算网络加载速率（秒/秒：1.0x 表示边下边播跟得上）
+    /// 采样 playableDuration 的增长，估算网络加载速率（秒/秒：1.0x 表示边下边播跟得上）。
+    /// 流式播放时缓冲会持续增长；即使已 prepared，也持续显示速率一段时间，方便用户感知下载速度。
     private func startBufferSampling() {
         bufferTimer?.invalidate()
         var lastBuffered: Double = 0
-        bufferTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        var stableCount = 0
+        bufferTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self = self, let a = self.adapter else { return }
             let p = a.playableDuration
             let delta = p - lastBuffered
             lastBuffered = p
             self.bufferedSeconds = p
-            if delta > 0.05 {
-                self.loadSpeedText = String(format: "%.1fx", delta)
-            } else if self.isPrepared {
-                self.loadSpeedText = ""
+            if delta > 0.02 {
+                // 每 0.5 秒缓冲的秒数 ×2 = 约等于几倍速
+                let rate = delta * 2.0
+                self.loadSpeedText = String(format: "%.1fx", rate)
+                stableCount = 0
+            } else {
+                stableCount += 1
+                // 缓冲停滞超过 ~4 秒才清掉速率，避免频繁闪烁
+                if stableCount > 8 { self.loadSpeedText = "" }
             }
         }
     }

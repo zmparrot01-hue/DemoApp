@@ -45,6 +45,9 @@ class AppState: ObservableObject {
     // WebDAV / SMB 网络资源库
     @Published var webdavLoadingCategoryId: UUID? = nil
     @Published var webdavLoadProgress: Double = 0
+    /// 网络视频/音频下载实时速度（字节/秒），0 表示未下载
+    @Published var mediaDownloadSpeed: Double = 0
+    @Published var mediaDownloadedBytes: Int64 = 0
     @Published var webdavError: String = ""
     /// 每个网络分类最近一次连接/加载结果（UI 上直接可见）
     @Published var webdavMessages: [UUID: String] = [:]
@@ -572,6 +575,32 @@ class AppState: ObservableObject {
         }
     }
 
+    /// 从「媒体分类」主页点击分类卡片进入：网络分类一律从配置根目录重新浏览。
+    /// 关键：必须清空该分类的历史导航栈，否则从子目录返回/dismiss 后再进入时，
+    /// 旧目录名会残留，导致路径不断累加（如「电影电视/交锋/心意」）。
+    func openCategory(_ id: UUID) {
+        if let cat = categories.first(where: { $0.id == id }),
+           cat.source == .webdav || cat.source == .smb {
+            webdavPathStacks[id] = nil
+            webdavDirectoryURLStacks[id] = nil
+            webdavFolderItems[id] = nil
+            webdavError = ""
+        }
+        enteredCategoryId = id
+    }
+
+    /// 关闭媒体列表时清空该网络分类的导航栈，下次进入从根目录开始
+    func closeCategory(_ id: UUID) {
+        webdavPathStacks[id] = nil
+        webdavDirectoryURLStacks[id] = nil
+        webdavFolderItems[id] = nil
+    }
+
+    /// 是否在 WebDAV/SMB 子目录（栈顶非根）
+    func webdavInSubfolder(_ id: UUID) -> Bool {
+        !(webdavPathStacks[id]?.isEmpty ?? true)
+    }
+
     /// 进入 WebDAV 子文件夹：直接用服务器返回的 href 在解析阶段固化的绝对 URL 压栈。
     /// 绝不再用「base + 目录名」二次拼接 —— 那是多级目录路径错乱的根源。
     func enterWebDAVFolder(_ id: UUID, item: WebDAVItem) {
@@ -895,43 +924,10 @@ class AppState: ObservableObject {
         }
     }
 
-    /// 音频播放：统一用 FSPlayer 内核（本地 / WebDAV 流式 / SMB 下载后）
+    /// 音频播放：统一用 FSPlayer 内核（本地 / WebDAV 下载后 / SMB 下载后）
     private func playAudio(_ song: Song) {
         if let remote = song.remoteURL, let config = webdavConfig(for: song) {
-            switch config {
-            case .webdav(let c):
-                // WebDAV 网络音频：直接把带认证的流地址交给 FSPlayer 边下边播，不再等整文件下载
-                let content: String
-                if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
-                    content = cached
-                } else {
-                    content = WebDAVService.streamingURLString(remote: remote, config: c)
-                }
-                let headers = WebDAVService.authorizationHeader(c).map { "Authorization: \($0)\r\n" }
-                startMediaEngine(content: content, title: song.title, remoteURL: remote,
-                                 headers: headers, isAudio: true)
-            case .smb:
-                // SMBClient 不支持 HTTP 流式，下载到本地后交给 FSPlayer
-                if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
-                    startMediaEngine(content: cached, title: song.title, remoteURL: remote, isAudio: true)
-                } else {
-                    webdavLoadProgress = 0
-                    toastMessage = "正在加载网络音频…"
-                    let item = WebDAVItem(name: (remote as NSString).lastPathComponent,
-                                          href: remote, size: 0, isDirectory: false)
-                    downloadRemote(item: item, config: config, song: song) { [weak self] result in
-                        guard let self = self else { return }
-                        switch result {
-                        case .success(let localURL):
-                            self.startMediaEngine(content: localURL.path, title: song.title,
-                                                  remoteURL: remote, isAudio: true)
-                        case .failure(let err):
-                            self.isPlaying = false
-                            self.toastMessage = "加载失败：\(err.localizedDescription)"
-                        }
-                    }
-                }
-            }
+            playRemoteMedia(song, remote: remote, config: config, isAudio: true)
             return
         }
 
@@ -945,6 +941,68 @@ class AppState: ObservableObject {
             }
         } else {
             isPlaying = false
+        }
+    }
+
+    /// 网络媒体统一入口：
+    /// - WebDAV：直接把带鉴权的 HTTP 流交给 FSPlayer 边下边播（不下载完整文件），立即弹出播放页
+    /// - SMB：SMBClient 不支持 HTTP 流式，只能先下载到本地再播（播放页会显示加载进度）
+    private func playRemoteMedia(_ song: Song, remote: String, config: RemoteConfig, isAudio: Bool) {
+        mediaDownloadSpeed = 0
+        mediaDownloadedBytes = 0
+        webdavError = ""
+
+        switch config {
+        case .webdav(let c):
+            // 命中缓存：秒开（缓存是之前 SMB 下载留下的，可复用）
+            if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
+                startMediaEngine(content: cached, title: song.title, remoteURL: remote,
+                                 headers: nil, isAudio: isAudio)
+                return
+            }
+            // 关键：流式播放（边下边播，不下载完整文件）。鉴权双保险：
+            // 1) URL 带 user:pass@host —— FFmpeg 原生转换为 Basic Auth；
+            // 2) 同时下发 Authorization 请求头 —— performSelector 兼容下发。
+            // 两条路任一生效即可鉴权，彻底解决「一直加载中」。
+            let content = WebDAVService.streamingURLString(remote: remote, config: c)
+            let headers = WebDAVService.authorizationHeader(c).map { "Authorization: \($0)\r\n" }
+            startMediaEngine(content: content, title: song.title, remoteURL: remote,
+                             headers: headers, isAudio: isAudio)
+
+        case .smb(let c):
+            // 视频：先弹出播放页显示加载进度；音频：留在正在播放页
+            if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
+                startMediaEngine(content: cached, title: song.title, remoteURL: remote, isAudio: isAudio)
+                return
+            }
+            if !isAudio { showVideoPlayer = true }
+            webdavLoadProgress = 0
+            toastMessage = "正在连接 SMB 网络媒体…"
+            let item = WebDAVItem(name: (remote as NSString).lastPathComponent,
+                                  href: remote, absoluteURL: remote, size: 0, isDirectory: false)
+            SMBApiService.download(item: item, config: c,
+                progress: { [weak self] p in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.currentSong?.id == song.id else { return }
+                        self.webdavLoadProgress = p
+                    }
+                },
+                completion: { [weak self] result in
+                    guard let self = self else { return }
+                    DispatchQueue.main.async {
+                        guard self.currentSong?.id == song.id else { return }
+                        switch result {
+                        case .success(let localURL):
+                            self.webdavCacheMap[remote] = localURL.path
+                            self.startMediaEngine(content: localURL.path, title: song.title,
+                                                  remoteURL: remote, isAudio: isAudio)
+                        case .failure(let err):
+                            self.isPlaying = false
+                            self.webdavError = "加载失败：\(err.localizedDescription)"
+                            self.toastMessage = "加载失败：\(err.localizedDescription)"
+                        }
+                    }
+                })
         }
     }
 
@@ -989,41 +1047,8 @@ class AppState: ObservableObject {
     /// - SMB 视频通过 SMBClient 下载到本地后再播放（SMBClient 不支持 HTTP 流式直连）
     private func playVideo(_ song: Song) {
         if let remote = song.remoteURL, let config = webdavConfig(for: song) {
-            switch config {
-            case .webdav(let c):
-                // 有本地缓存则优先用缓存（秒开），否则直接流式播放网络 URL
-                let content: String
-                if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
-                    content = cached
-                } else {
-                    content = WebDAVService.streamingURLString(remote: remote, config: c)
-                }
-                let headers = WebDAVService.authorizationHeader(c).map { "Authorization: \($0)\r\n" }
-                startMediaEngine(content: content, title: song.title, remoteURL: remote,
-                                 headers: headers, isAudio: false)
-                return
-            case .smb:
-                if let cached = webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
-                    startMediaEngine(content: cached, title: song.title, remoteURL: remote, isAudio: false)
-                    return
-                }
-                webdavLoadProgress = 0
-                toastMessage = "正在加载 SMB 视频到本地…"
-                let item = WebDAVItem(name: (remote as NSString).lastPathComponent,
-                                      href: remote, size: 0, isDirectory: false)
-                downloadRemote(item: item, config: config, song: song) { [weak self] result in
-                    guard let self = self else { return }
-                    switch result {
-                    case .success(let localURL):
-                        self.startMediaEngine(content: localURL.path, title: song.title,
-                                              remoteURL: remote, isAudio: false)
-                    case .failure(let err):
-                        self.isPlaying = false
-                        self.toastMessage = "视频加载失败：\(err.localizedDescription)"
-                    }
-                }
-                return
-            }
+            playRemoteMedia(song, remote: remote, config: config, isAudio: false)
+            return
         }
         if let name = song.fileName {
             let url = importedDir.appendingPathComponent(name)
@@ -1045,30 +1070,6 @@ class AppState: ObservableObject {
             play(song)
         } else {
             showVideoPlayer = true
-        }
-    }
-
-    /// 网络资源下载（WebDAV / SMB 自动分流），成功后写入缓存映射
-    private func downloadRemote(item: WebDAVItem, config: RemoteConfig, song: Song,
-                                completion: @escaping (Result<URL, Error>) -> Void) {
-        let progress: (Double) -> Void = { [weak self] p in
-            DispatchQueue.main.async { self?.webdavLoadProgress = p }
-        }
-        let finish: (Result<URL, Error>) -> Void = { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                guard self.currentSong?.id == song.id else { return }
-                if case .success(let url) = result {
-                    self.webdavCacheMap[song.remoteURL ?? ""] = url.path
-                }
-                completion(result)
-            }
-        }
-        switch config {
-        case .webdav(let c):
-            WebDAVService.download(item: item, config: c, progress: progress, completion: finish)
-        case .smb(let c):
-            SMBApiService.download(item: item, config: c, progress: progress, completion: finish)
         }
     }
 

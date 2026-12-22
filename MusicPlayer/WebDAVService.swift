@@ -264,7 +264,9 @@ class WebDAVService {
             comps.password = base.password
             comps.host = base.host
             comps.port = base.port
-            comps.path = encoded
+            // 关键：用 percentEncodedPath 直接赋值已编码路径，避免 URLComponents.path
+            // 把 % 再编码成 %25（这正是含中文路径多级目录 404 的元凶）
+            comps.percentEncodedPath = encoded
             return comps.url
         }
         // 3) 相对当前目录：base 必须是以 / 结尾的目录 URL。
@@ -330,6 +332,30 @@ class WebDAVService {
         return ["mp3", "m4a", "aac", "wav", "flac", "mp4", "ogg", "aiff", "aif"].contains(ext)
     }
 
+    /// 带真实下载速度/进度的下载（供网络视频使用）。基于 URLSessionDataDelegate 逐块写入，
+    /// 既能拿到毫秒级真实速度，又能绕开 FSPlayer 对 WebDAV 鉴权头支持的不确定性。
+    static func downloadWithSpeed(item: WebDAVItem, config: WebDAVConfig,
+                                  onProgress: @escaping (Double, Double, Int64) -> Void, // progress 0...1, speed 字节/秒, 已下载字节
+                                  completion: @escaping (Result<URL, Error>) -> Void) {
+        guard let fileURL = resolveURL(for: item, config: config) else {
+            completion(.failure(davError(-1, "文件地址无效")))
+            return
+        }
+        var req = request(for: fileURL, method: "GET", config: config)
+        req.setValue("*/*", forHTTPHeaderField: "Accept")
+        let ext = (item.name as NSString).pathExtension.lowercased()
+        let fileName = "\(UUID().uuidString).\(ext.isEmpty ? "mp4" : ext)"
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("webdavcache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent(fileName)
+        let downloader = WebDAVDownloader(request: req, destURL: dest)
+        downloader.onProgress = onProgress
+        downloader.onComplete = completion
+        WebDAVDownloader.retain(downloader)
+        downloader.start()
+    }
+
     // MARK: - XML 解析（DAV:multistatus）
     private static func parseMultistatus(data: Data, baseURL: URL) -> [WebDAVItem] {
         let parser = MultistatusParser()
@@ -338,6 +364,99 @@ class WebDAVService {
         xmlParser.delegate = parser
         xmlParser.parse()
         return parser.items
+    }
+}
+
+// MARK: - 带真实速度回调的下载器
+/// 用 URLSessionDataDelegate 逐块写文件，统计真实下载速度（字节/秒）与进度。
+final class WebDAVDownloader: NSObject, URLSessionDataDelegate {
+    private var session: URLSession!
+    private var task: URLSessionDataTask?
+    private let request: URLRequest
+    private let destURL: URL
+    private var fileHandle: FileHandle?
+    private var expectedLength: Int64 = -1
+    private var totalBytes: Int64 = 0
+    private var windowStart: Date = Date()
+    private var windowBytes: Int64 = 0
+
+    var onProgress: ((Double, Double, Int64) -> Void)?
+    var onComplete: ((Result<URL, Error>) -> Void)?
+
+    init(request: URLRequest, destURL: URL) {
+        self.request = request
+        self.destURL = destURL
+        super.init()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30
+        self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+    }
+
+    func start() {
+        task = session.dataTask(with: request)
+        task?.resume()
+    }
+
+    func cancel() {
+        task?.cancel()
+        session.invalidateAndCancel()
+        WebDAVDownloader.release(self)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let msg = http.statusCode == 401 || http.statusCode == 403
+                ? "账号或密码错误（HTTP \(http.statusCode)）"
+                : "下载失败（HTTP \(http.statusCode)）"
+            completionHandler(.cancel)
+            onComplete?(.failure(NSError(domain: "WebDAV", code: http.statusCode,
+                                         userInfo: [NSLocalizedDescriptionKey: msg])))
+            WebDAVDownloader.release(self)
+            return
+        }
+        expectedLength = response.expectedContentLength
+        FileManager.default.createFile(atPath: destURL.path, contents: nil)
+        fileHandle = try? FileHandle(forWritingTo: destURL)
+        windowStart = Date()
+        windowBytes = 0
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        fileHandle?.write(data)
+        totalBytes += Int64(data.count)
+        windowBytes += Int64(data.count)
+        let now = Date()
+        let dt = now.timeIntervalSince(windowStart)
+        if dt >= 0.4 {
+            let speed = Double(windowBytes) / dt
+            let progress = expectedLength > 0 ? Double(totalBytes) / Double(expectedLength) : 0
+            onProgress?(progress, speed, totalBytes)
+            windowStart = now
+            windowBytes = 0
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        fileHandle?.closeFile()
+        fileHandle = nil
+        if let error = error {
+            onComplete?(.failure(error))
+        } else {
+            onProgress?(1.0, 0, totalBytes)
+            onComplete?(.success(destURL))
+        }
+        WebDAVDownloader.release(self)
+    }
+
+    // 强引用持有活跃下载任务（URLSession.delegate 是 weak）
+    private static var active: [WebDAVDownloader] = []
+    private static let lock = NSLock()
+    static func retain(_ d: WebDAVDownloader) { lock.lock(); active.append(d); lock.unlock() }
+    static func release(_ d: WebDAVDownloader) {
+        lock.lock(); active.removeAll { $0 === d }; lock.unlock()
     }
 }
 
@@ -404,11 +523,34 @@ private class MultistatusParser: NSObject, XMLParserDelegate {
                 let size = Int64(currentSize.trimmingCharacters(in: .whitespaces)) ?? 0
                 // 在解析阶段就把 href 固化成完整绝对 URL，之后导航/播放全程复用，不再二次拼路径
                 let abs = baseURL.flatMap { WebDAVService.absoluteURL(from: href, base: $0) }?.absoluteString ?? href
+                // PROPFIND Depth:1 会返回「请求目录自身」这一条，必须过滤掉，
+                // 否则进入「电影电视」后列表里又会显示一个「电影电视」文件夹
+                if Self.isSelfEntry(absoluteURL: abs, name: name, isDirectory: isCollection, baseURL: baseURL) {
+                    break
+                }
                 items.append(WebDAVItem(name: name, href: href, absoluteURL: abs, size: size, isDirectory: isCollection))
             }
         default:
             break
         }
         currentElement = ""
+    }
+
+    /// 判断该 response 是否为「请求目录自身」（Depth:1 第一条通常是自己）
+    private static func isSelfEntry(absoluteURL abs: String, name: String,
+                                    isDirectory: Bool, baseURL: URL?) -> Bool {
+        guard isDirectory, let base = baseURL else { return false }
+        func normalized(_ s: String) -> String {
+            var x = s
+            while x.hasSuffix("/") { x.removeLast() }
+            return x
+        }
+        // 绝对 URL 相等（忽略尾部斜杠）
+        if normalized(abs) == normalized(base.absoluteString) { return true }
+        // 名称等于 base 最后一段且路径层级一致：兼容部分服务器 href 编码差异
+        let baseName = (base.path as NSString).lastPathComponent
+        if !baseName.isEmpty, baseName == name,
+           normalized(abs).hasSuffix(normalized(base.absoluteString)) { return true }
+        return false
     }
 }
