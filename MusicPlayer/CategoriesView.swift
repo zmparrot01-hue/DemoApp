@@ -173,6 +173,14 @@ private struct NewCategorySheet: View {
                                 }
 
                                 field("主机地址", text: $host, placeholder: "192.168.1.100 或 dav.example.com")
+                                    .onChange(of: host) { newValue in
+                                        var cleaned = newValue
+                                        if let range = cleaned.range(of: "://") {
+                                            cleaned = String(cleaned[range.upperBound...])
+                                        }
+                                        cleaned = cleaned.replacingOccurrences(of: "/", with: "")
+                                        if cleaned != newValue { host = cleaned }
+                                    }
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 6) {
                                         Text("端口").font(.caption).foregroundStyle(Theme.sub)
@@ -207,12 +215,18 @@ private struct NewCategorySheet: View {
                             .clipShape(RoundedRectangle(cornerRadius: 14))
                         }
 
-                        // 结果提示
-                        if !resultMessage.isEmpty {
+                        // 连接状态 / 结果提示（紧跟按钮上方，立即可见）
+                        if testing || !resultMessage.isEmpty {
                             HStack(spacing: 8) {
-                                Image(systemName: resultMessage.hasPrefix("成功") ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(resultMessage.hasPrefix("成功") ? Theme.green : Theme.red)
-                                Text(resultMessage).font(.caption).foregroundStyle(.white)
+                                if testing {
+                                    ProgressView().tint(Theme.accent)
+                                    Text("正在连接 \(previewURL) …")
+                                        .font(.caption).foregroundStyle(Theme.accent)
+                                } else {
+                                    Image(systemName: resultMessage.hasPrefix("成功") ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                        .foregroundStyle(resultMessage.hasPrefix("成功") ? Theme.green : Theme.red)
+                                    Text(resultMessage).font(.caption).foregroundStyle(.white)
+                                }
                             }
                             .padding(12).background(Theme.card)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -224,7 +238,7 @@ private struct NewCategorySheet: View {
                         } label: {
                             HStack {
                                 if testing { ProgressView().tint(.white) }
-                                Text(type == .webdav ? "连接并创建分类库" : "创建分类")
+                                Text(testing ? "连接中…" : (type == .webdav ? "连接并创建分类库" : "创建分类"))
                                     .font(.headline)
                             }
                             .foregroundStyle(.white)
@@ -238,6 +252,7 @@ private struct NewCategorySheet: View {
             }
             .navigationTitle("新建分类")
             .navigationBarTitleDisplayMode(.inline)
+            .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }.foregroundStyle(Theme.sub)
@@ -298,10 +313,15 @@ private struct NewCategorySheet: View {
             state.addCategory(name: trimmed)
             dismiss()
         } else {
+            let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !h.isEmpty else {
+                resultMessage = "请填写主机地址"
+                return
+            }
             testing = true
             resultMessage = ""
-            let config = WebDAVConfig(host: host.trimmingCharacters(in: .whitespaces),
-                                      port: Int(port) ?? 80,
+            let config = WebDAVConfig(host: h,
+                                      port: Int(port.trimmingCharacters(in: .whitespaces)) ?? 80,
                                       path: path.trimmingCharacters(in: .whitespaces),
                                       username: username,
                                       password: password,

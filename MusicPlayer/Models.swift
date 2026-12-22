@@ -147,9 +147,35 @@ struct AutoStopState: Codable, Equatable {
     static let disabled = AutoStopState(enabled: false, hours: 0, stopDate: nil)
 }
 
-// 循环模式
+// 循环模式（旧存档兼容）
 enum RepeatMode: Int, Codable {
     case off = 0
     case all = 1
     case one = 2
+}
+
+// 统一播放模式：顺序 → 随机 → 列表循环 → 单曲循环
+enum PlayMode: Int, Codable {
+    case sequential = 0
+    case shuffle = 1
+    case loopAll = 2
+    case loopOne = 3
+
+    var title: String {
+        switch self {
+        case .sequential: return "顺序播放"
+        case .shuffle: return "随机播放"
+        case .loopAll: return "列表循环"
+        case .loopOne: return "单曲循环"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .sequential: return "arrow.right"
+        case .shuffle: return "shuffle"
+        case .loopAll: return "repeat"
+        case .loopOne: return "repeat.1"
+        }
+    }
 }

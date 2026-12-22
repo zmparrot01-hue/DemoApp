@@ -39,7 +39,7 @@ struct NowPlayingView: View {
                     }
                     .padding(.horizontal, 20)
 
-                    // 封面（真实封面 + 播放旋转）
+                    // 封面：遮盖层 + 圆形光盘内部旋转
                     AlbumArt(
                         title: state.currentSong?.title ?? "慕音",
                         image: state.currentSong.flatMap { state.artwork(for: $0) },
@@ -85,19 +85,14 @@ struct NowPlayingView: View {
                     }
                     .padding(.horizontal, 24)
 
-                    // 播放控制
-                    HStack(spacing: 24) {
-                        // 随机（可切换）
-                        Button { state.toggleShuffle() } label: {
-                            Image(systemName: "shuffle")
-                                .font(.title3)
-                                .foregroundStyle(state.isShuffle ? Theme.accent : Theme.sub)
-                        }
-                        // 上一曲
+                    // 播放控制：随机与循环合并到右侧，点击切换播放模式
+                    HStack(spacing: 20) {
+                        Color.clear.frame(width: 46, height: 46)
+
                         Button { state.playPrevious() } label: {
                             Image(systemName: "backward.fill").font(.title).foregroundStyle(.white)
                         }
-                        // 播放 / 暂停
+
                         Button { state.togglePlay() } label: {
                             Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
                                 .font(.system(size: 30, weight: .bold))
@@ -107,36 +102,37 @@ struct NowPlayingView: View {
                                 .clipShape(Circle())
                                 .shadow(color: Theme.accent.opacity(0.4), radius: 16, y: 6)
                         }
-                        // 下一曲
+
                         Button { state.playNext() } label: {
                             Image(systemName: "forward.fill").font(.title).foregroundStyle(.white)
                         }
-                        // 循环（off / all / one）
-                        Button { state.cycleRepeat() } label: {
-                            ZStack(alignment: .bottomTrailing) {
-                                Image(systemName: "repeat")
-                                    .font(.title3)
-                                    .foregroundStyle(state.repeatMode == .off ? Theme.sub : Theme.accent)
-                                if state.repeatMode == .one {
-                                    Text("1")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(Theme.accent)
-                                        .offset(x: 6, y: 6)
-                                }
+
+                        // 合并模式按钮：顺序 → 随机 → 列表循环 → 单曲循环
+                        Button { state.cyclePlayMode() } label: {
+                            VStack(spacing: 2) {
+                                Image(systemName: state.playMode.icon)
+                                    .font(.system(size: 17, weight: .semibold))
+                                Text(shortModeText(state.playMode))
+                                    .font(.system(size: 9, weight: .medium))
                             }
-                            .frame(width: 30, height: 30)
+                            .foregroundStyle(state.playMode == .sequential ? Theme.sub : Theme.accent)
+                            .frame(width: 46, height: 46)
+                            .background((state.playMode == .sequential ? Theme.card : Theme.accent.opacity(0.14)))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
                         }
+                        .buttonStyle(.plain)
                     }
                     .padding(.vertical, 4)
 
-                    // 音量
+                    // 音量（自定义滑块，避免 ScrollView 手势抢占导致拖动无效）
                     HStack(spacing: 12) {
-                        Image(systemName: "speaker.wave.2.fill").foregroundStyle(Theme.sub)
-                        Slider(value: Binding(
-                            get: { state.volume },
-                            set: { state.setVolume($0) }
-                        ), in: 0...1).tint(Theme.accent)
-                        Image(systemName: "speaker.fill").foregroundStyle(Theme.sub)
+                        Image(systemName: state.volume <= 0.01 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .foregroundStyle(Theme.sub)
+                            .frame(width: 20)
+                        VolumeBar()
+                        Image(systemName: "speaker.fill")
+                            .foregroundStyle(Theme.sub)
+                            .frame(width: 20)
                     }
                     .padding(.horizontal, 24)
 
@@ -147,5 +143,52 @@ struct NowPlayingView: View {
                 }
             }
         }
+    }
+
+    private func shortModeText(_ mode: PlayMode) -> String {
+        switch mode {
+        case .sequential: return "顺序"
+        case .shuffle: return "随机"
+        case .loopAll: return "循环"
+        case .loopOne: return "单曲"
+        }
+    }
+}
+
+// 高优先级手势音量滑块，保证在 ScrollView 内也能正常调节
+private struct VolumeBar: View {
+    @EnvironmentObject var state: AppState
+
+    var body: some View {
+        GeometryReader { geo in
+            let trackHeight: CGFloat = 6
+            let knob: CGFloat = 18
+            let width = max(0, geo.size.width - knob)
+            let x = width * state.volume
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Theme.card2)
+                    .frame(height: trackHeight)
+                Capsule()
+                    .fill(Theme.gradient())
+                    .frame(width: max(trackHeight, x + knob / 2), height: trackHeight)
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: knob, height: knob)
+                    .offset(x: x)
+                    .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
+            }
+            .frame(height: 28)
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let ratio = Double(value.location.x / max(1, width))
+                        state.setVolume(ratio)
+                    }
+            )
+        }
+        .frame(height: 28)
     }
 }

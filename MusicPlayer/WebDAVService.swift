@@ -25,10 +25,35 @@ class WebDAVService {
         return "Basic \(data.base64EncodedString())"
     }
 
+    private static func shortSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 8
+        cfg.timeoutIntervalForResource = 12
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }
+
+    /// 容错构造 URL：自动去掉主机地址里误填的协议，逐段编码中文/空格路径
+    static func makeURL(_ config: WebDAVConfig) -> URL? {
+        var host = config.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        host = host.replacingOccurrences(of: "https://", with: "")
+        host = host.replacingOccurrences(of: "http://", with: "")
+        if let slash = host.firstIndex(of: "/") { host = String(host[..<slash]) }
+        guard !host.isEmpty else { return nil }
+        var p = config.path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.isEmpty { p = "/" }
+        if !p.hasPrefix("/") { p = "/" + p }
+        let encoded = p.components(separatedBy: "/").map {
+            $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? $0
+        }.joined(separator: "/")
+        let scheme = config.useHTTPS ? "https" : "http"
+        return URL(string: "\(scheme)://\(host):\(config.port)\(encoded)")
+    }
+
     private static func request(for url: URL, method: String, config: WebDAVConfig) -> URLRequest {
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.timeoutInterval = 20
+        req.timeoutInterval = 8
         if let auth = authHeader(config) {
             req.setValue(auth, forHTTPHeaderField: "Authorization")
         }
@@ -36,37 +61,67 @@ class WebDAVService {
         return req
     }
 
-    // MARK: - 测试连接（PROPFIND Depth:0）
+    private static func davError(_ code: Int, _ message: String) -> Error {
+        NSError(domain: "WebDAV", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    // MARK: - 测试连接（PROPFIND Depth:0，失败时回退 GET 探测）
     static func testConnection(config: WebDAVConfig, completion: @escaping (Result<Void, Error>) -> Void) {
-        guard let url = URL(string: config.baseURL) else {
-            completion(.failure(NSError(domain: "WebDAV", code: -1, userInfo: [NSLocalizedDescriptionKey: "地址无效"])))
+        guard let url = makeURL(config) else {
+            completion(.failure(davError(-1, "地址无效，请填写主机地址")))
             return
         }
+        let session = shortSession()
+        let finished = NSLock()
+        var completed = false
+        let finish: (Result<Void, Error>) -> Void = { result in
+            finished.lock()
+            if completed { finished.unlock(); return }
+            completed = true
+            finished.unlock()
+            completion(result)
+        }
+
         var req = request(for: url, method: "PROPFIND", config: config)
         req.setValue("0", forHTTPHeaderField: "Depth")
         req.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = propfindBody()
 
-        URLSession.shared.dataTask(with: req) { data, response, error in
-            if let error = error { completion(.failure(error)); return }
-            guard let http = response as? HTTPURLResponse else {
-                completion(.failure(NSError(domain: "WebDAV", code: -2, userInfo: [NSLocalizedDescriptionKey: "无响应"])))
-                return
+        session.dataTask(with: req) { _, response, error in
+            if let http = response as? HTTPURLResponse {
+                if (200...299).contains(http.statusCode) {
+                    finish(.success(()))
+                    return
+                }
+                if http.statusCode == 401 || http.statusCode == 403 {
+                    finish(.failure(davError(http.statusCode, "账号或密码错误（HTTP \(http.statusCode)）")))
+                    return
+                }
+                // PROPFIND 被拒绝时，尝试 GET 探测服务器是否可达
             }
-            if (200...299).contains(http.statusCode) {
-                completion(.success(()))
-            } else {
-                let msg = "连接失败（HTTP \(http.statusCode)）\n请检查地址、端口、账号密码"
-                completion(.failure(NSError(domain: "WebDAV", code: http.statusCode,
-                                            userInfo: [NSLocalizedDescriptionKey: msg])))
-            }
+            let getReq = request(for: url, method: "GET", config: config)
+            session.dataTask(with: getReq) { _, resp, getError in
+                if let http = resp as? HTTPURLResponse {
+                    if http.statusCode == 401 || http.statusCode == 403 {
+                        finish(.failure(davError(http.statusCode, "账号或密码错误（HTTP \(http.statusCode)）")))
+                        return
+                    }
+                    if (200...299).contains(http.statusCode) {
+                        finish(.success(()))
+                        return
+                    }
+                    finish(.failure(davError(http.statusCode, "连接失败（HTTP \(http.statusCode)），请检查地址与端口")))
+                    return
+                }
+                finish(.failure(getError ?? davError(-2, "无法连接服务器，请检查主机、端口与同一网络")))
+            }.resume()
         }.resume()
     }
 
     // MARK: - 列出目录音频（PROPFIND Depth:1）
     static func listAudioFiles(config: WebDAVConfig, completion: @escaping (Result<[WebDAVItem], Error>) -> Void) {
-        guard let url = URL(string: config.baseURL) else {
-            completion(.failure(NSError(domain: "WebDAV", code: -1, userInfo: [NSLocalizedDescriptionKey: "地址无效"])))
+        guard let url = makeURL(config) else {
+            completion(.failure(davError(-1, "地址无效")))
             return
         }
         var req = request(for: url, method: "PROPFIND", config: config)
@@ -74,16 +129,17 @@ class WebDAVService {
         req.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = propfindBody()
 
-        URLSession.shared.dataTask(with: req) { data, response, error in
+        shortSession().dataTask(with: req) { data, response, error in
             if let error = error { completion(.failure(error)); return }
             guard let http = response as? HTTPURLResponse, let data = data else {
-                completion(.failure(NSError(domain: "WebDAV", code: -2, userInfo: [NSLocalizedDescriptionKey: "无响应"])))
+                completion(.failure(davError(-2, "无响应")))
                 return
             }
             guard (200...299).contains(http.statusCode) else {
-                let msg = "加载失败（HTTP \(http.statusCode)）"
-                completion(.failure(NSError(domain: "WebDAV", code: http.statusCode,
-                                            userInfo: [NSLocalizedDescriptionKey: msg])))
+                let msg = http.statusCode == 401 || http.statusCode == 403
+                    ? "账号或密码错误（HTTP \(http.statusCode)）"
+                    : "加载失败（HTTP \(http.statusCode)）"
+                completion(.failure(davError(http.statusCode, msg)))
                 return
             }
             let items = parseMultistatus(data: data)
@@ -133,12 +189,11 @@ class WebDAVService {
 
     // 解析出可播放的完整 URL（供 Song.remoteURL 使用）
     static func resolveURL(for item: WebDAVItem, config: WebDAVConfig) -> URL? {
-        guard let base = URL(string: config.baseURL) else { return nil }
+        guard let base = makeURL(config) else { return nil }
         if item.href.hasPrefix("http://") || item.href.hasPrefix("https://") {
             return URL(string: item.href)
         }
-        var encoded = item.href
-        encoded = encoded.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? encoded
+        let encoded = item.href.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? item.href
         return URL(string: encoded, relativeTo: base)?.absoluteURL
     }
 

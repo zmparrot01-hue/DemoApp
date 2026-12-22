@@ -67,10 +67,21 @@ class AppState: ObservableObject {
     }()
 
     init() {
+        setupAudioSession()
         loadOrSeed()
         setupProgressTimer()
         setupStopTimer()
         setupLANServer()
+    }
+
+    private func setupAudioSession() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setActive(true)
+        } catch {
+            // 播放时系统会再次激活，此处仅做最佳努力
+        }
     }
 
     // MARK: - 分类
@@ -98,7 +109,7 @@ class AppState: ObservableObject {
         save()
     }
 
-    /// 新建 WebDAV 分类（返回新建分类 id 与连接结果）
+    /// 新建 WebDAV 分类（返回新建分类 id 与连接结果，带超时看门狗保证一定有反馈）
     func addWebDAVCategory(name: String, config: WebDAVConfig,
                            completion: @escaping (Bool, UUID?, String) -> Void) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -106,19 +117,35 @@ class AppState: ObservableObject {
             completion(false, nil, "分类名称不能为空")
             return
         }
+        let lock = NSLock()
+        var finished = false
+        let finish: (Bool, UUID?, String) -> Void = { ok, cid, msg in
+            lock.lock()
+            if finished { lock.unlock(); return }
+            finished = true
+            lock.unlock()
+            completion(ok, cid, msg)
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) {
+            finish(false, nil, "连接超时（12 秒），请检查主机地址、端口与网络")
+        }
+
         WebDAVService.testConnection(config: config) { [weak self] result in
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self = self else {
+                    finish(false, nil, "页面已关闭，请重试")
+                    return
+                }
                 switch result {
                 case .success:
                     let cat = Category(name: trimmed, source: .webdav, webdav: config)
                     self.categories.append(cat)
                     self.save()
-                    completion(true, cat.id, "连接成功")
-                    // 连接成功后自动加载目录音频
+                    finish(true, cat.id, "连接成功，正在加载目录音频…")
                     self.loadWebDAVCategory(cat.id)
                 case .failure(let err):
-                    completion(false, nil, err.localizedDescription)
+                    finish(false, nil, err.localizedDescription)
                 }
             }
         }
@@ -447,7 +474,7 @@ class AppState: ObservableObject {
         play(songs[(idx - 1 + songs.count) % songs.count])
     }
 
-    func toggleShuffle() { isShuffle.toggle() }
+    func toggleShuffle() { isShuffle.toggle(); save() }
 
     func cycleRepeat() {
         switch repeatMode {
@@ -455,6 +482,41 @@ class AppState: ObservableObject {
         case .all: repeatMode = .one
         case .one: repeatMode = .off
         }
+        save()
+    }
+
+    /// 统一播放模式（随机与循环合并后的状态）
+    var playMode: PlayMode {
+        get {
+            if isShuffle { return .shuffle }
+            switch repeatMode {
+            case .off: return .sequential
+            case .all: return .loopAll
+            case .one: return .loopOne
+            }
+        }
+        set {
+            switch newValue {
+            case .sequential: isShuffle = false; repeatMode = .off
+            case .shuffle: isShuffle = true; repeatMode = .off
+            case .loopAll: isShuffle = false; repeatMode = .all
+            case .loopOne: isShuffle = false; repeatMode = .one
+            }
+        }
+    }
+
+    /// 点击右侧模式按钮：顺序 → 随机 → 列表循环 → 单曲循环
+    func cyclePlayMode() {
+        let next: PlayMode
+        switch playMode {
+        case .sequential: next = .shuffle
+        case .shuffle: next = .loopAll
+        case .loopAll: next = .loopOne
+        case .loopOne: next = .sequential
+        }
+        playMode = next
+        toastMessage = "播放模式：\(next.title)"
+        save()
     }
 
     func seek(to value: Double) {
@@ -467,8 +529,9 @@ class AppState: ObservableObject {
     }
 
     func setVolume(_ value: Double) {
-        volume = value
-        player?.volume = Float(value)
+        volume = min(1, max(0, value))
+        player?.volume = Float(volume)
+        save()
     }
 
     private func setupProgressTimer() {

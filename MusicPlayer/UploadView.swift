@@ -73,6 +73,12 @@ struct UploadView: View {
                             }
                             Spacer()
                             Button {
+                                state.lanServer.refreshIP()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .foregroundStyle(Theme.sub)
+                            }
+                            Button {
                                 UIPasteboard.general.string = state.lanServer.serverURL
                                 copied = true
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
@@ -174,6 +180,7 @@ struct UploadView: View {
                 .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
             }
         }
+        .onAppear { state.lanServer.refreshIP() }
         .sheet(isPresented: $showFilePicker) {
             MusicFilePicker { urls in
                 if let cid = state.currentCategoryId {

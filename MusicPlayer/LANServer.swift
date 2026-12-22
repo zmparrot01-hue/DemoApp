@@ -17,7 +17,7 @@ import Glibc
 class LANServer: ObservableObject {
     @Published var isRunning = false
     @Published var localIP: String = ""
-    @Published var port: UInt16 = 8080
+    @Published var port: UInt16 = 80
     @Published var uploadProgress: Double = 0      // 0...1
     @Published var uploadingName: String = ""
     @Published var lastMessage: String = ""
@@ -26,48 +26,79 @@ class LANServer: ObservableObject {
 
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.muyin.lanserver", qos: .utility)
+    private let pathMonitor = NWPathMonitor()
+    private let monitorQueue = DispatchQueue(label: "com.muyin.netmonitor", qos: .utility)
 
-    var serverURL: String {
-        "http://\(localIP.isEmpty ? "192.168.1.1" : localIP):\(port)"
+    init() {
+        // 网络变化时立即刷新 IP，避免首次显示错误地址
+        pathMonitor.pathUpdateHandler = { [weak self] _ in
+            self?.refreshIP()
+        }
+        pathMonitor.start(queue: monitorQueue)
+        refreshIP()
     }
 
-    // MARK: - 获取 Wi-Fi 局域网 IP
+    deinit {
+        pathMonitor.cancel()
+    }
+
+    /// 80 端口时地址不带端口号，其他端口才显式带端口
+    var serverURL: String {
+        guard !localIP.isEmpty else { return "正在获取本机 IP…" }
+        return port == 80 ? "http://\(localIP)" : "http://\(localIP):\(port)"
+    }
+
+    /// 主动刷新局域网 IP（进入页面 / 开启服务时调用）
+    func refreshIP() {
+        let ip = Self.wifiIPAddress()
+        DispatchQueue.main.async {
+            self.localIP = ip ?? ""
+        }
+    }
+
+    // MARK: - 获取 Wi-Fi 局域网 IP（遍历所有网卡，优先 en0/en1）
     static func wifiIPAddress() -> String? {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
         defer { freeifaddrs(ifaddr) }
 
-        var result: String?
+        var fallback: String?
         var ptr = firstAddr
         while true {
             let ifa = ptr.pointee
-            let family = ifa.ifa_addr.pointee.sa_family
-            if family == UInt8(AF_INET) {
+            if let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
                 let name = String(cString: ifa.ifa_name)
-                // en0 = Wi-Fi（iPhone），en1 也尝试
-                if name == "en0" || name == "en1" {
-                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    let res = getnameinfo(
-                        ifa.ifa_addr,
-                        socklen_t(ifa.ifa_addr.pointee.sa_len),
-                        &hostname, socklen_t(hostname.count),
-                        nil, 0, NI_NUMERICHOST
-                    )
-                    if res == 0 {
-                        let ip = String(cString: hostname)
-                        if !ip.hasPrefix("127.") { result = ip; break }
+                var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                let res = getnameinfo(
+                    addr,
+                    socklen_t(addr.pointee.sa_len),
+                    &hostname, socklen_t(hostname.count),
+                    nil, 0, NI_NUMERICHOST
+                )
+                if res == 0 {
+                    let ip = String(cString: hostname)
+                    if ip.hasPrefix("127.") || ip.hasPrefix("169.254.") {
+                        // 跳过回环与链路本地地址
+                    } else if name == "en0" || name == "en1" {
+                        return ip
+                    } else if fallback == nil {
+                        fallback = ip
                     }
                 }
             }
             if let next = ifa.ifa_next { ptr = next } else { break }
         }
-        return result
+        return fallback
     }
 
     // MARK: - 启动 / 停止
     func start() {
-        localIP = LANServer.wifiIPAddress() ?? "192.168.1.1"
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+        refreshIP()
+        startOnPort(80, allowFallback: true)
+    }
+
+    private func startOnPort(_ targetPort: UInt16, allowFallback: Bool) {
+        guard let nwPort = NWEndpoint.Port(rawValue: targetPort) else {
             lastMessage = "端口无效"
             return
         }
@@ -76,6 +107,10 @@ class LANServer: ObservableObject {
         do {
             listener = try NWListener(using: params, on: nwPort)
         } catch {
+            if allowFallback && targetPort == 80 {
+                startOnPort(8080, allowFallback: false)
+                return
+            }
             lastMessage = "启动失败：\(error.localizedDescription)"
             return
         }
@@ -87,9 +122,20 @@ class LANServer: ObservableObject {
             DispatchQueue.main.async {
                 switch state {
                 case .ready:
+                    self?.port = targetPort
                     self?.isRunning = true
-                    self?.lastMessage = "服务已开启"
+                    self?.refreshIP()
+                    self?.lastMessage = targetPort == 80
+                        ? "服务已开启（80 端口，地址无需输入端口号）"
+                        : "服务已开启（端口 \(targetPort)）"
                 case .failed(let err):
+                    // iOS 禁止普通 App 绑定 80 端口时自动回退到 8080
+                    if allowFallback && targetPort == 80 {
+                        self?.listener?.cancel()
+                        self?.listener = nil
+                        self?.startOnPort(8080, allowFallback: false)
+                        return
+                    }
                     self?.isRunning = false
                     self?.lastMessage = "服务出错：\(err.localizedDescription)"
                 case .cancelled:
@@ -106,6 +152,7 @@ class LANServer: ObservableObject {
         listener?.cancel()
         listener = nil
         isRunning = false
+        port = 80
         uploadProgress = 0
         lastMessage = "服务已停止"
     }
@@ -157,14 +204,15 @@ class LANServer: ObservableObject {
     }
 
     private func finishAndRespond(connection: NWConnection, buffer: Data?, header: String) {
-        if header.hasPrefix("POST"), let data = buffer, let headerEnd = Self.findHeaderEnd(in: data) {
+        let isUpload = header.hasPrefix("POST")
+        var succeeded = true
+        if isUpload, let data = buffer, let headerEnd = Self.findHeaderEnd(in: data), headerEnd + 4 <= data.count {
             let body = data.subdata(in: (headerEnd + 4)..<data.count)
-            self.processUpload(body: body, header: header)
+            succeeded = self.processUpload(body: body, header: header)
         }
 
-        let isUpload = header.hasPrefix("POST")
         let bodyString = isUpload
-            ? "{\"ok\":true,\"message\":\"上传成功\"}"
+            ? "{\"ok\":\(succeeded ? "true" : "false"),\"message\":\"\(succeeded ? "上传成功" : "上传失败")\"}"
             : Self.uploadPageHTML()
         let contentType = isUpload ? "application/json; charset=utf-8" : "text/html; charset=utf-8"
         let response = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nContent-Length: \(bodyString.utf8.count)\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n\(bodyString)"
@@ -175,13 +223,14 @@ class LANServer: ObservableObject {
     }
 
     // MARK: - 解析 multipart 并保存文件
-    private func processUpload(body: Data, header: String) {
-        guard let boundary = Self.boundary(from: header) else { return }
+    private func processUpload(body: Data, header: String) -> Bool {
+        guard let boundary = Self.boundary(from: header) else { return false }
         let marker = Data("--\(boundary)".utf8)
         var parts = Self.split(data: body, separator: marker)
         // 去掉开头空段和结尾 "--"
         parts = parts.filter { $0.count > 0 && !$0.starts(with: Data("--".utf8)) }
 
+        var saved = 0
         for part in parts {
             if let (filename, fileData) = Self.parsePart(part), !fileData.isEmpty {
                 let safeName = filename.isEmpty ? "\(UUID().uuidString).mp3" : filename
@@ -189,6 +238,7 @@ class LANServer: ObservableObject {
                 let saveURL = docDir.appendingPathComponent(safeName)
                 do {
                     try fileData.write(to: saveURL)
+                    saved += 1
                     DispatchQueue.main.async {
                         self.uploadingName = safeName
                         self.lastMessage = "已接收：\(safeName)"
@@ -199,7 +249,8 @@ class LANServer: ObservableObject {
                 }
             }
         }
-        DispatchQueue.main.async { self.uploadProgress = 1.0 }
+        DispatchQueue.main.async { self.uploadProgress = saved > 0 ? 1.0 : 0 }
+        return saved > 0
     }
 
     // MARK: - 工具
@@ -286,7 +337,7 @@ class LANServer: ObservableObject {
         return (filename, fileData)
     }
 
-    // MARK: - 上传网页
+    // MARK: - 上传网页（待上传列表 + 每文件独立进度条）
     private static func uploadPageHTML() -> String {
         """
         <!DOCTYPE html>
@@ -299,88 +350,152 @@ class LANServer: ObservableObject {
           * { box-sizing: border-box; }
           body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
                  background:linear-gradient(160deg,#0B0D14,#1D2231); color:#fff; min-height:100vh;
-                 display:flex; align-items:center; justify-content:center; padding:24px; }
-          .card { width:100%; max-width:520px; background:#161A26; border:1px solid #2A3042;
-                  border-radius:20px; padding:32px; box-shadow:0 20px 60px rgba(0,0,0,.4); }
+                 display:flex; align-items:flex-start; justify-content:center; padding:24px; }
+          .card { width:100%; max-width:560px; background:#161A26; border:1px solid #2A3042;
+                  border-radius:20px; padding:28px; box-shadow:0 20px 60px rgba(0,0,0,.4); }
           .logo { width:52px; height:52px; border-radius:14px;
                   background:linear-gradient(135deg,#7C8CFF,#B06CFF); display:flex;
                   align-items:center; justify-content:center; font-size:26px; margin-bottom:16px; }
           h1 { margin:0 0 6px; font-size:24px; }
-          p  { margin:0 0 24px; color:#8A90A6; font-size:14px; }
-          label { display:block; border:2px dashed #3A4260; border-radius:14px; padding:36px 20px;
+          p  { margin:0 0 20px; color:#8A90A6; font-size:14px; }
+          .drop { display:block; border:2px dashed #3A4260; border-radius:14px; padding:30px 20px;
                   text-align:center; cursor:pointer; transition:.2s; background:#1D2231; }
-          label:hover { border-color:#7C8CFF; background:#232940; }
+          .drop:hover, .drop.hover { border-color:#7C8CFF; background:#232940; }
           input[type=file] { display:none; }
-          .btn { display:block; width:100%; margin-top:18px; padding:14px; border:none; border-radius:12px;
+          .btn { display:block; width:100%; margin-top:16px; padding:14px; border:none; border-radius:12px;
                  background:linear-gradient(135deg,#7C8CFF,#B06CFF); color:#fff; font-size:16px;
                  font-weight:600; cursor:pointer; }
           .btn:disabled { opacity:.45; cursor:not-allowed; }
-          .progress-wrap { margin-top:20px; display:none; }
-          .bar { height:10px; background:#0B0D14; border-radius:6px; overflow:hidden; }
-          .bar > i { display:block; height:100%; width:0; background:linear-gradient(90deg,#7C8CFF,#4AD9A4); transition:width .2s; }
-          .pct { text-align:right; font-size:13px; color:#8A90A6; margin-top:8px; }
-          .list { margin-top:18px; font-size:13px; color:#4AD9A4; max-height:160px; overflow:auto; }
-          .item { padding:6px 0; border-bottom:1px solid #2A3042; }
+          .section { margin-top:20px; font-size:13px; color:#8A90A6; font-weight:600; }
+          .queue { margin-top:10px; max-height:340px; overflow:auto; }
+          .file { background:#1D2231; border-radius:10px; padding:12px 14px; margin-bottom:8px; }
+          .fhead { display:flex; justify-content:space-between; align-items:center; gap:10px; }
+          .fname { font-size:14px; font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+          .fmeta { font-size:12px; color:#8A90A6; flex-shrink:0; }
+          .bar { height:6px; background:#0B0D14; border-radius:4px; overflow:hidden; margin-top:9px; }
+          .bar > i { display:block; height:100%; width:0;
+                     background:linear-gradient(90deg,#7C8CFF,#4AD9A4); transition:width .15s; }
+          .fstatus { font-size:11px; color:#8A90A6; margin-top:6px; text-align:right; }
+          .fstatus.ok { color:#4AD9A4; }
+          .fstatus.err { color:#FF5A6E; }
+          .summary { margin-top:14px; padding:12px 14px; background:#121624; border-radius:10px; display:none; }
+          .stitle { display:flex; justify-content:space-between; font-size:12px; color:#8A90A6; }
         </style>
         </head>
         <body>
           <div class="card">
             <div class="logo">&#9835;</div>
             <h1>慕音 · 音乐导入</h1>
-            <p>选择音乐文件，上传到手机的当前分类</p>
-            <label>
+            <p>选择或拖入音乐文件，上传到手机当前分类</p>
+            <label class="drop" id="drop">
               <div style="font-size:40px;margin-bottom:8px">&#9099;</div>
-              <div style="font-size:16px">点击选择音乐文件</div>
+              <div style="font-size:16px">点击选择音乐文件，或拖放到此处</div>
               <div style="font-size:13px;color:#8A90A6;margin-top:6px">支持 MP3 / M4A / WAV / FLAC，可多选</div>
               <input type="file" id="file" multiple accept="audio/*,.mp3,.m4a,.wav,.flac">
             </label>
             <button class="btn" id="upload" disabled>开始上传</button>
-            <div class="progress-wrap" id="pw">
-              <div class="bar"><i id="bar"></i></div>
-              <div class="pct" id="pct">0%</div>
+            <div class="summary" id="summary">
+              <div class="stitle"><span>总进度</span><span id="totalPct">0%</span></div>
+              <div class="bar"><i id="totalBar"></i></div>
             </div>
-            <div class="list" id="list"></div>
+            <div class="section" id="qtitle" style="display:none">待上传列表</div>
+            <div class="queue" id="queue"></div>
           </div>
           <script>
             const fileInput = document.getElementById('file');
+            const dropZone = document.getElementById('drop');
             const uploadBtn = document.getElementById('upload');
-            const pw = document.getElementById('pw');
-            const bar = document.getElementById('bar');
-            const pct = document.getElementById('pct');
-            const list = document.getElementById('list');
-            fileInput.addEventListener('change', () => {
-              uploadBtn.disabled = fileInput.files.length === 0;
-            });
-            uploadBtn.addEventListener('click', () => {
-              const files = fileInput.files;
-              if (!files.length) return;
-              pw.style.display = 'block';
-              let done = 0;
-              for (const f of files) {
+            const queue = document.getElementById('queue');
+            const qtitle = document.getElementById('qtitle');
+            const summary = document.getElementById('summary');
+            const totalBar = document.getElementById('totalBar');
+            const totalPct = document.getElementById('totalPct');
+            let files = [];
+            let statuses = [];
+
+            function esc(s){ return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+            function fmtSize(n){ return n < 1048576 ? (n/1024).toFixed(1)+' KB' : (n/1048576).toFixed(2)+' MB'; }
+
+            function setFiles(list){
+              files = Array.from(list);
+              statuses = files.map(() => ({ pct: 0, state: '待上传' }));
+              queue.innerHTML = '';
+              files.forEach((f, i) => {
+                const row = document.createElement('div');
+                row.className = 'file';
+                row.innerHTML = '<div class="fhead"><span class="fname">'+esc(f.name)+'</span><span class="fmeta">'+fmtSize(f.size)+'</span></div>'
+                  + '<div class="bar"><i id="bar'+i+'"></i></div>'
+                  + '<div class="fstatus" id="st'+i+'">待上传</div>';
+                queue.appendChild(row);
+              });
+              const has = files.length > 0;
+              uploadBtn.disabled = !has;
+              qtitle.style.display = has ? 'block' : 'none';
+              summary.style.display = has ? 'block' : 'none';
+              qtitle.textContent = has ? ('待上传列表 · ' + files.length + ' 个文件') : '';
+              updateSummary();
+            }
+
+            function updateRow(i){
+              const st = statuses[i];
+              document.getElementById('bar'+i).style.width = st.pct + '%';
+              const el = document.getElementById('st'+i);
+              el.textContent = st.state === '上传中' ? ('上传中 ' + st.pct + '%') : st.state;
+              el.className = 'fstatus' + (st.state === '已完成' ? ' ok' : st.state.indexOf('失败') >= 0 ? ' err' : '');
+            }
+
+            function updateSummary(){
+              const total = files.reduce((a,f) => a + f.size, 0);
+              const loaded = files.reduce((a,f,i) => a + f.size * statuses[i].pct / 100, 0);
+              const pct = total ? Math.round(loaded / total * 100) : 0;
+              totalBar.style.width = pct + '%';
+              totalPct.textContent = pct + '%';
+            }
+
+            function uploadOne(i){
+              return new Promise(resolve => {
+                const f = files[i];
                 const fd = new FormData();
                 fd.append('file', f, f.name);
                 const xhr = new XMLHttpRequest();
                 xhr.open('POST', '/upload', true);
-                xhr.upload.onprogress = (e) => {
-                  if (e.lengthComputable) {
-                    const per = (done + e.loaded / e.total) / files.length;
-                    const val = Math.round(per * 100);
-                    bar.style.width = val + '%';
-                    pct.textContent = val + '%';
+                statuses[i].pct = 0; statuses[i].state = '上传中';
+                updateRow(i); updateSummary();
+                xhr.upload.onprogress = e => {
+                  if (e.lengthComputable){
+                    statuses[i].pct = Math.min(99, Math.round(e.loaded / e.total * 100));
+                    updateRow(i); updateSummary();
                   }
                 };
                 xhr.onload = () => {
-                  done++;
-                  const item = document.createElement('div');
-                  item.className = 'item';
-                  item.textContent = '✓ ' + f.name;
-                  list.appendChild(item);
-                  if (done === files.length) {
-                    bar.style.width = '100%'; pct.textContent = '100% 上传完成';
-                  }
+                  let ok = false;
+                  try { ok = JSON.parse(xhr.responseText).ok === true; }
+                  catch(err) { ok = xhr.status >= 200 && xhr.status < 300; }
+                  statuses[i].pct = ok ? 100 : 0;
+                  statuses[i].state = ok ? '已完成' : '上传失败';
+                  updateRow(i); updateSummary();
+                  resolve(ok);
+                };
+                xhr.onerror = () => {
+                  statuses[i].pct = 0; statuses[i].state = '上传失败（网络错误）';
+                  updateRow(i); updateSummary();
+                  resolve(false);
                 };
                 xhr.send(fd);
-              }
+              });
+            }
+
+            fileInput.addEventListener('change', e => setFiles(e.target.files));
+            dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('hover'); });
+            dropZone.addEventListener('dragleave', () => dropZone.classList.remove('hover'));
+            dropZone.addEventListener('drop', e => {
+              e.preventDefault(); dropZone.classList.remove('hover');
+              setFiles(e.dataTransfer.files);
+            });
+            uploadBtn.addEventListener('click', async () => {
+              uploadBtn.disabled = true;
+              for (let i = 0; i < files.length; i++) { await uploadOne(i); }
+              uploadBtn.disabled = false;
             });
           </script>
         </body>
