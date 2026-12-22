@@ -92,7 +92,8 @@ class SMBApiService {
                     let isDir = f.isDirectory
                     if !isDir && !Song.isMediaFile(f.name) { continue }
                     items.append(WebDAVItem(name: f.name, href: rel,
-                                            size: Int64(f.size), isDirectory: isDir))
+                                            size: Int64(f.size), isDirectory: isDir,
+                                            modifiedDate: f.lastWriteTime))
                 }
                 DispatchQueue.main.async { completion(.success(items)) }
             } catch {

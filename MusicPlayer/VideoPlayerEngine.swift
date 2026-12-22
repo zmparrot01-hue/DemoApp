@@ -212,14 +212,18 @@ class VideoPlayerEngine: ObservableObject {
         }
     }
 
-    /// 下载并激活某条在线字幕
+    /// 下载并激活某条在线字幕（单选：切换时先关闭已挂载的字幕，避免多条叠加显示）
     func activate(candidate: SubtitleCandidate) {
+        // 若点选的正是当前字幕，忽略，避免重复挂载
+        if subtitleActive && currentSubtitleName == candidate.displayName { return }
         subtitleLoading = true
         SubtitleService.download(candidate: candidate) { [weak self] result in
             guard let self = self else { return }
             self.subtitleLoading = false
             switch result {
             case .success(let url):
+                // 单选关键：先关闭当前字幕轨，再挂载新字幕
+                self.adapter?.closeSubtitle()
                 let ok = self.adapter?.loadSubtitle(url, activate: true) ?? false
                 if ok {
                     self.subtitleActive = true

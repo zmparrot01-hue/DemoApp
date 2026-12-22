@@ -68,10 +68,19 @@ struct VideoPlayerView: View {
                 errorOverlay
             }
 
-            // 字幕面板
+            // 字幕面板：全屏遮罩 + 居中面板，横竖屏都完整可见，点击外部可关闭
             if showSubtitlePanel {
-                subtitlePanel
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                GeometryReader { geo in
+                    ZStack {
+                        Color.black.opacity(0.5)
+                            .ignoresSafeArea()
+                            .onTapGesture { withAnimation { showSubtitlePanel = false } }
+                        subtitlePanel
+                            .frame(width: min(380, geo.size.width - 32))
+                            .frame(maxHeight: geo.size.height - 60)
+                    }
+                }
+                .transition(.opacity)
             }
         }
         .statusBar(hidden: true)
@@ -152,55 +161,58 @@ struct VideoPlayerView: View {
                     .frame(minWidth: 44, alignment: .leading)
             }
 
-            // 控制行：上一集 / 大播放 / 下一集 / 字
-            HStack(alignment: .center, spacing: 0) {
-                Spacer()
-                controlButton(systemImage: "backward.end.fill", size: 26) { state.playPrevious() }
-                    .frame(width: 64, height: 64)
+            // 控制行：左右两列等宽 → 播放按钮精确居中；其余按钮按当前顺序分布左右，尺寸缩小约 50%
+            HStack(alignment: .center, spacing: 20) {
+                // 左列：上一集（靠右，贴近播放按钮）
+                HStack(spacing: 0) {
+                    controlButton(systemImage: "backward.end.fill", size: 17) { state.playPrevious() }
+                        .frame(width: 40, height: 40)
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
 
-                Spacer()
+                // 中：播放/暂停（固定 44，精确居中）
                 playPauseButton
-                    .frame(width: 76, height: 76)
+                    .frame(width: 44, height: 44)
 
-                Spacer()
-                controlButton(systemImage: "forward.end.fill", size: 26) { state.playNext() }
-                    .frame(width: 64, height: 64)
-
-                Spacer()
-                subtitleButton
-                    .frame(width: 64, height: 64)
-                Spacer()
+                // 右列：下一集 + 字（靠左，贴近播放按钮）
+                HStack(spacing: 18) {
+                    controlButton(systemImage: "forward.end.fill", size: 17) { state.playNext() }
+                        .frame(width: 40, height: 40)
+                    subtitleButtonSmall
+                        .frame(width: 40, height: 40)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(.horizontal, 20)
         .padding(.bottom, max(22, bottomSafeInset))
     }
 
-    // 大播放/暂停按钮
+    // 播放/暂停按钮（缩小约 50%）
     private var playPauseButton: some View {
         Button { engine.togglePlay() } label: {
             ZStack {
                 Circle().fill(Material.ultraThin)
                 Circle().stroke(Color.white.opacity(0.28), lineWidth: 0.8)
                 Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 30, weight: .semibold))
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(.white)
-                    .offset(x: engine.isPlaying ? 0 : 2)
+                    .offset(x: engine.isPlaying ? 0 : 1)
             }
         }
         .buttonStyle(.plain)
         .environment(\.colorScheme, .dark)
     }
 
-    // 圆形"字"字幕按钮
-    private var subtitleButton: some View {
+    // 圆形"字"字幕按钮（缩小约 50%）
+    private var subtitleButtonSmall: some View {
         Button { showSubtitlePanel.toggle() } label: {
             ZStack {
                 Circle().fill(engine.subtitleActive
                               ? AnyShapeStyle(Theme.accent.opacity(0.9))
                               : AnyShapeStyle(Material.ultraThin))
                 Circle().stroke(Color.white.opacity(engine.subtitleActive ? 0.5 : 0.22), lineWidth: 0.8)
-                Text("字").font(.system(size: 20, weight: .semibold)).foregroundStyle(.white)
+                Text("字").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
             }
         }
         .buttonStyle(.plain)
@@ -291,15 +303,19 @@ struct VideoPlayerView: View {
         .padding(.horizontal, 36)
     }
 
-    // MARK: - 字幕面板
+    // MARK: - 字幕面板（居中显示，横竖屏完整可见）
     private var subtitlePanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("在线字幕").font(.headline).foregroundStyle(.white)
                 Spacer()
                 Button { showSubtitlePanel = false } label: {
-                    Image(systemName: "xmark").foregroundStyle(.white)
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title2).foregroundStyle(.white.opacity(0.8))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
             HStack(spacing: 8) {
                 TextField("输入片名搜索字幕", text: $subtitleSearchText)
@@ -319,11 +335,11 @@ struct VideoPlayerView: View {
                     Image(systemName: "eye.slash").foregroundStyle(.white)
                     Text("隐藏在线字幕").font(.subheadline).foregroundStyle(.white)
                 }
-                .frame(maxWidth: .infinity).padding(12)
+                .frame(maxWidth: .infinity).padding(10)
                 .background(Theme.card).clipShape(RoundedRectangle(cornerRadius: 10))
             }
             ScrollView {
-                VStack(spacing: 8) {
+                VStack(spacing: 6) {
                     ForEach(engine.subtitleCandidates) { item in
                         Button { engine.activate(candidate: item) } label: {
                             HStack(spacing: 8) {
@@ -336,26 +352,22 @@ struct VideoPlayerView: View {
                                 }
                                 Spacer()
                             }
-                            .padding(10).background(Theme.card2).clipShape(RoundedRectangle(cornerRadius: 10))
+                            .padding(9).background(Theme.card2).clipShape(RoundedRectangle(cornerRadius: 10))
                         }
                         .buttonStyle(.plain)
                     }
                     if engine.subtitleCandidates.isEmpty && !engine.subtitleLoading {
                         Text("未匹配到在线字幕，可手动输入片名搜索")
-                            .font(.caption).foregroundStyle(.white.opacity(0.6)).padding(.vertical, 20)
+                            .font(.caption).foregroundStyle(.white.opacity(0.6)).padding(.vertical, 16)
                     }
                 }
             }
-            .frame(maxHeight: 300)
         }
-        .padding(16)
-        .frame(width: min(360, UIScreen.main.bounds.width * 0.9))
+        .padding(14)
         .background(.ultraThinMaterial)
         .environment(\.colorScheme, .dark)
         .clipShape(RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.12), lineWidth: 0.5))
-        .position(x: UIScreen.main.bounds.width - min(360, UIScreen.main.bounds.width * 0.9) / 2 - 8,
-                  y: UIScreen.main.bounds.height / 2)
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.14), lineWidth: 0.5))
     }
 
     // MARK: - 方向

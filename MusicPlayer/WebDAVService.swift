@@ -14,6 +14,7 @@ struct WebDAVItem: Identifiable, Hashable {
     var absoluteURL: String = ""  // 解析后的完整绝对 URL：进入目录/下载/播放统一使用，杜绝二次拼接导致路径错乱
     let size: Int64
     let isDirectory: Bool
+    var modifiedDate: Date? = nil // 服务器返回的文件修改日期（用于按日期排序）
 }
 
 class WebDAVService {
@@ -322,6 +323,8 @@ class WebDAVService {
             <d:resourcetype/>
             <d:getcontentlength/>
             <d:displayname/>
+            <d:getlastmodified/>
+            <d:creationdate/>
           </d:prop>
         </d:propfind>
         """.data(using: .utf8) ?? Data()
@@ -468,10 +471,25 @@ private class MultistatusParser: NSObject, XMLParserDelegate {
 
     private var currentHref: String = ""
     private var currentSize: String = ""
+    private var currentDateText: String = ""
     private var isCollection = false
     private var inHref = false
     private var inSize = false
+    private var inDate = false
     private var currentElement = ""
+
+    /// 解析 WebDAV 返回的日期（RFC1123 / ISO8601 两种常见格式）
+    private static func parseDate(_ s: String) -> Date? {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return nil }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        for f in ["EEE, dd MMM yyyy HH:mm:ss Z", "yyyy-MM-dd'T'HH:mm:ssZ", "yyyy-MM-dd'T'HH:mm:ss.SSSZ", "yyyy-MM-dd HH:mm:ss"] {
+            fmt.dateFormat = f
+            if let d = fmt.date(from: t) { return d }
+        }
+        return nil
+    }
 
     /// XMLParser 对带命名空间的标签会返回 "d:response" 这样的名字，
     /// 统一取冒号后的本地名才能正确匹配（这是之前一直列不出文件的根因）
@@ -488,6 +506,7 @@ private class MultistatusParser: NSObject, XMLParserDelegate {
         case "response":
             currentHref = ""
             currentSize = ""
+            currentDateText = ""
             isCollection = false
         case "href":
             inHref = true
@@ -495,6 +514,9 @@ private class MultistatusParser: NSObject, XMLParserDelegate {
         case "getcontentlength":
             inSize = true
             currentSize = ""
+        case "getlastmodified", "creationdate":
+            inDate = true
+            currentDateText = ""
         case "collection":
             isCollection = true
         default:
@@ -505,6 +527,7 @@ private class MultistatusParser: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         if inHref { currentHref += string }
         if inSize { currentSize += string }
+        if inDate { currentDateText += string }
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String,
@@ -514,6 +537,8 @@ private class MultistatusParser: NSObject, XMLParserDelegate {
             inHref = false
         case "getcontentlength":
             inSize = false
+        case "getlastmodified", "creationdate":
+            inDate = false
         case "response":
             let href = currentHref.trimmingCharacters(in: .whitespacesAndNewlines)
             if !href.isEmpty {
@@ -521,6 +546,7 @@ private class MultistatusParser: NSObject, XMLParserDelegate {
                 if decoded.hasSuffix("/") { decoded = String(decoded.dropLast()) }
                 let name = (decoded as NSString).lastPathComponent
                 let size = Int64(currentSize.trimmingCharacters(in: .whitespaces)) ?? 0
+                let date = Self.parseDate(currentDateText)
                 // 在解析阶段就把 href 固化成完整绝对 URL，之后导航/播放全程复用，不再二次拼路径
                 let abs = baseURL.flatMap { WebDAVService.absoluteURL(from: href, base: $0) }?.absoluteString ?? href
                 // PROPFIND Depth:1 会返回「请求目录自身」这一条，必须过滤掉，
@@ -528,7 +554,7 @@ private class MultistatusParser: NSObject, XMLParserDelegate {
                 if Self.isSelfEntry(absoluteURL: abs, name: name, isDirectory: isCollection, baseURL: baseURL) {
                     break
                 }
-                items.append(WebDAVItem(name: name, href: href, absoluteURL: abs, size: size, isDirectory: isCollection))
+                items.append(WebDAVItem(name: name, href: href, absoluteURL: abs, size: size, isDirectory: isCollection, modifiedDate: date))
             }
         default:
             break

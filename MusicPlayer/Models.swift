@@ -20,11 +20,12 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     var remoteURL: String?        // WebDAV / SMB 远端资源唯一 URL（供缓存与去重）
     var isVideo: Bool = false     // 是否为视频文件
     var sourceType: String = "local"  // local / webdav / smb
+    var fileDate: Date? = nil     // 文件修改日期（用于「按日期排序」，越新越靠前）
 
     init(id: UUID = UUID(), title: String, artist: String = "未知艺术家", album: String = "",
          duration: Double = 0, quality: String = "本地文件", fileName: String? = nil,
          artworkFile: String? = nil, remoteURL: String? = nil, isVideo: Bool = false,
-         sourceType: String = "local") {
+         sourceType: String = "local", fileDate: Date? = nil) {
         self.id = id
         self.title = title
         self.artist = artist
@@ -36,10 +37,11 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
         self.remoteURL = remoteURL
         self.isVideo = isVideo
         self.sourceType = sourceType
+        self.fileDate = fileDate
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, artist, album, duration, quality, fileName, artworkFile, remoteURL, isVideo, sourceType
+        case id, title, artist, album, duration, quality, fileName, artworkFile, remoteURL, isVideo, sourceType, fileDate
     }
 
     /// 根据扩展名判断是否为视频（用于导入与远端目录）
@@ -66,6 +68,7 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
         remoteURL = try? c.decode(String.self, forKey: .remoteURL)
         isVideo = (try? c.decode(Bool.self, forKey: .isVideo)) ?? false
         sourceType = (try? c.decode(String.self, forKey: .sourceType)) ?? "local"
+        fileDate = try? c.decode(Date.self, forKey: .fileDate)
     }
 
     var durationText: String {

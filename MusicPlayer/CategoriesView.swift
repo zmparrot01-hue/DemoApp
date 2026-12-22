@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import AVFoundation
 
 struct CategoriesView: View {
     @EnvironmentObject var state: AppState
@@ -35,24 +36,6 @@ struct CategoriesView: View {
                                 .background(Theme.gradient()).clipShape(Capsule())
                         }
                     }
-
-                    // 当前已进入横幅
-                    HStack(spacing: 10) {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(state.hasEnteredCategory ? Theme.green : Theme.sub)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("当前已进入").font(.caption).foregroundStyle(Theme.sub)
-                            Text(state.currentCategory?.name ?? "未进入分类")
-                                .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                        }
-                        Spacer()
-                        if state.hasEnteredCategory {
-                            Button("退出") { state.exitCategory() }
-                                .font(.caption.weight(.semibold)).foregroundStyle(Theme.sub)
-                        }
-                    }
-                    .padding(14)
-                    .background((state.hasEnteredCategory ? Theme.green : Theme.card).opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
 
                     // 全部分类
                     HStack {
@@ -495,6 +478,10 @@ struct CategorySongsView: View {
     let categoryId: UUID
     @State private var selected: Set<UUID> = []
     @State private var editing = false
+    // 视图偏好（列表/网格、排序方式）——用户可在「...」设置弹窗里切换
+    @AppStorage("mediaViewMode") private var viewMode: Int = 0        // 0=列表 1=网格
+    @AppStorage("mediaSortMode") private var sortMode: Int = 0        // 0=名称 1=日期(新→旧)
+    @State private var showSettings = false
 
     private var category: Category? { state.categories.first { $0.id == categoryId } }
     private var songs: [Song] { category?.songs ?? [] }
@@ -503,6 +490,28 @@ struct CategorySongsView: View {
     private var inSubfolder: Bool { !(state.webdavPathStacks[categoryId]?.isEmpty ?? true) }
     private var folders: [WebDAVItem] {
         isRemote ? (state.webdavFolderItems[categoryId]?.filter { $0.isDirectory } ?? []) : []
+    }
+
+    /// 排序后的文件夹（网络分类）：文件夹始终置顶，按名称或日期排序
+    private var sortedFolders: [WebDAVItem] {
+        folders.sorted { a, b in
+            if sortMode == 1, let da = a.modifiedDate, let db = b.modifiedDate {
+                return da > db
+            }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+
+    /// 排序后的文件列表
+    private var sortedSongs: [Song] {
+        songs.sorted { a, b in
+            if sortMode == 1 {
+                if let da = a.fileDate, let db = b.fileDate { return da > db }
+                if a.fileDate != nil { return true }
+                if b.fileDate != nil { return false }
+            }
+            return a.title.localizedStandardCompare(b.title) == .orderedAscending
+        }
     }
 
     var body: some View {
@@ -530,17 +539,20 @@ struct CategorySongsView: View {
                             .lineLimit(1)
                     }
                     Spacer()
+                    // 网络分类：「...」设置（列表/网格、排序）；进入目录自动刷新，无需手动刷新按钮
                     if isRemote {
-                        Button { state.reloadWebDAVCategory(categoryId) } label: {
-                            Image(systemName: "arrow.clockwise")
+                        Button { showSettings = true } label: {
+                            Image(systemName: "ellipsis.circle")
                                 .font(.title3).foregroundStyle(Theme.accent)
                                 .frame(width: 40, height: 40)
                                 .background(Theme.card).clipShape(Circle())
                         }
-                    }
-                    Button { editing.toggle(); selected.removeAll() } label: {
-                        Text(editing ? "完成" : "选择")
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.accent)
+                    } else {
+                        // 本地分类保留选择（多选删除）
+                        Button { editing.toggle(); selected.removeAll() } label: {
+                            Text(editing ? "完成" : "选择")
+                                .font(.subheadline.weight(.semibold)).foregroundStyle(Theme.accent)
+                        }
                     }
                     // 明确的关闭按钮：任何时候都能返回「媒体分类」主页
                     Button { closeSheet() } label: {
@@ -573,102 +585,33 @@ struct CategorySongsView: View {
                 }
 
                 ScrollView {
-                    LazyVStack(spacing: 10) {
-                        // WebDAV 文件夹：点击进入，左上角可返回上一级
-                        ForEach(folders) { item in
-                            Button { state.enterWebDAVFolder(categoryId, item: item) } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "folder.fill")
-                                        .font(.title3).foregroundStyle(Theme.accent)
-                                        .frame(width: 34, height: 34)
-                                        .background(Theme.accent.opacity(0.12))
-                                        .clipShape(RoundedRectangle(cornerRadius: 9))
-                                    Text(item.name).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                                    Spacer()
-                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.sub)
-                                }
-                                .padding(12)
-                                .background(Theme.card2)
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        ForEach(songs) { song in
-                            let isCurrent = state.currentSong?.id == song.id
-                            HStack(spacing: 12) {
-                                if editing {
-                                    Image(systemName: selected.contains(song.id) ? "checkmark.circle.fill" : "circle")
-                                        .font(.title3)
-                                        .foregroundStyle(selected.contains(song.id) ? Theme.accent : Theme.sub)
-                                        .onTapGesture { toggleSelect(song.id) }
-                                }
-                                if song.isVideo {
-                                    Image(systemName: "video.fill")
-                                        .font(.title3).foregroundStyle(Theme.accent)
-                                        .frame(width: 44, height: 44)
-                                        .background(Theme.accent.opacity(0.12))
-                                        .clipShape(RoundedRectangle(cornerRadius: 9))
-                                } else {
-                                    AlbumArt(title: song.title, image: state.artwork(for: song), size: 44)
-                                }
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 4) {
-                                        Text(song.title).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                                            .lineLimit(1)
-                                        if song.isVideo {
-                                            Text("视频").font(.caption2.weight(.semibold))
-                                                .foregroundStyle(Theme.accent)
-                                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                                .background(Theme.accent.opacity(0.14)).clipShape(Capsule())
-                                        }
-                                    }
-                                    Text(song.artist).font(.caption).foregroundStyle(Theme.sub)
-                                }
-                                Spacer()
-                                if isCurrent {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "waveform").font(.caption2).foregroundStyle(Theme.green)
-                                        Text("正在播放").font(.caption2).foregroundStyle(Theme.green)
-                                    }
-                                }
-                                if song.remoteURL != nil {
-                                    Image(systemName: "cloud").font(.caption).foregroundStyle(Theme.accent)
-                                }
-                                Text(song.durationText).font(.caption.monospacedDigit()).foregroundStyle(Theme.sub)
-                            }
-                            .padding(12)
-                            .background(isCurrent ? Theme.accent.opacity(0.16) : Theme.card)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .stroke(isCurrent ? Theme.accent.opacity(0.5) : .clear, lineWidth: 1)
-                            )
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                if editing { toggleSelect(song.id) }
-                                else { state.playFromList(song, categoryId: categoryId) }
+                    if songs.isEmpty && folders.isEmpty && !isLoading {
+                        VStack(spacing: 10) {
+                            Image(systemName: "music.note.list")
+                                .font(.system(size: 40)).foregroundStyle(Theme.sub.opacity(0.6))
+                            Text(isRemote ? "目录中没有文件" : "该分类还没有媒体文件")
+                                .font(.subheadline).foregroundStyle(Theme.sub)
+                            if isRemote, let msg = state.webdavMessages[categoryId], !msg.isEmpty {
+                                Text(msg).font(.caption).foregroundStyle(Theme.sub)
+                                    .multilineTextAlignment(.center)
                             }
                         }
-                        if songs.isEmpty && folders.isEmpty && !isLoading {
-                            VStack(spacing: 10) {
-                                Image(systemName: "music.note.list")
-                                    .font(.system(size: 40)).foregroundStyle(Theme.sub.opacity(0.6))
-                                Text(isRemote ? "目录中没有文件" : "该分类还没有媒体文件")
-                                    .font(.subheadline).foregroundStyle(Theme.sub)
-                                if isRemote, let msg = state.webdavMessages[categoryId], !msg.isEmpty {
-                                    Text(msg).font(.caption).foregroundStyle(Theme.sub)
-                                        .multilineTextAlignment(.center)
-                                }
-                                if isRemote {
-                                    Button("重新加载") { state.reloadWebDAVCategory(categoryId) }
-                                        .font(.caption).foregroundStyle(Theme.accent)
-                                }
-                            }
-                            .frame(maxWidth: .infinity).padding(.vertical, 50)
+                        .frame(maxWidth: .infinity).padding(.vertical, 50)
+                    } else if viewMode == 1 {
+                        // 网格视图：2 列，视频自动生成缩略图
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 12) {
+                            ForEach(sortedFolders) { item in folderGridCell(item) }
+                            ForEach(sortedSongs) { song in songGridCell(song) }
                         }
+                        .padding(.horizontal, 20)
+                    } else {
+                        // 列表视图（现状）
+                        LazyVStack(spacing: 10) {
+                            ForEach(sortedFolders) { item in folderListRow(item) }
+                            ForEach(sortedSongs) { song in songListRow(song) }
+                        }
+                        .padding(.horizontal, 20)
                     }
-                    .padding(.horizontal, 20)
                 }
 
                 if editing {
@@ -696,6 +639,196 @@ struct CategorySongsView: View {
             }
         }
         .onAppear { if isRemote { state.reloadWebDAVCategory(categoryId) } }
+        .sheet(isPresented: $showSettings) { settingsSheet }
+    }
+
+    // MARK: - 列表显示设置弹窗（图2）
+    private var settingsSheet: some View {
+        NavigationStack {
+            ZStack {
+                Theme.bg.ignoresSafeArea()
+                List {
+                    Section("显示方式") {
+                        Button { viewMode = 0 } label: {
+                            HStack {
+                                Label("列表", systemImage: "list.bullet").foregroundStyle(.white)
+                                Spacer()
+                                if viewMode == 0 { Image(systemName: "checkmark").foregroundStyle(Theme.accent) }
+                            }
+                        }
+                        Button { viewMode = 1 } label: {
+                            HStack {
+                                Label("网格（2 列）", systemImage: "square.grid.2x2").foregroundStyle(.white)
+                                Spacer()
+                                if viewMode == 1 { Image(systemName: "checkmark").foregroundStyle(Theme.accent) }
+                            }
+                        }
+                    }
+                    Section("排列") {
+                        Button { sortMode = 0 } label: {
+                            HStack {
+                                Label("名称", systemImage: "textformat.abc").foregroundStyle(.white)
+                                Spacer()
+                                if sortMode == 0 { Image(systemName: "checkmark").foregroundStyle(Theme.accent) }
+                            }
+                        }
+                        Button { sortMode = 1 } label: {
+                            HStack {
+                                Label("日期（最新在前）", systemImage: "arrow.down").foregroundStyle(.white)
+                                Spacer()
+                                if sortMode == 1 { Image(systemName: "checkmark").foregroundStyle(Theme.accent) }
+                            }
+                        }
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .scrollContentBackground(.hidden)
+            }
+            .navigationTitle("显示设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showSettings = false }.foregroundStyle(Theme.accent)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    // MARK: - 列表行
+    private func folderListRow(_ item: WebDAVItem) -> some View {
+        Button { state.enterWebDAVFolder(categoryId, item: item) } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "folder.fill")
+                    .font(.title3).foregroundStyle(Theme.accent)
+                    .frame(width: 34, height: 34)
+                    .background(Theme.accent.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                Text(item.name).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.sub)
+            }
+            .padding(12)
+            .background(Theme.card2)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func songListRow(_ song: Song) -> some View {
+        let isCurrent = state.currentSong?.id == song.id
+        return HStack(spacing: 12) {
+            if editing {
+                Image(systemName: selected.contains(song.id) ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(selected.contains(song.id) ? Theme.accent : Theme.sub)
+                    .onTapGesture { toggleSelect(song.id) }
+            }
+            if song.isVideo {
+                VideoThumbnail(song: song)
+                    .frame(width: 44, height: 44)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+            } else {
+                AlbumArt(title: song.title, image: state.artwork(for: song), size: 44)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text(song.title).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                    if song.isVideo {
+                        Text("视频").font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Theme.accent.opacity(0.14)).clipShape(Capsule())
+                    }
+                }
+                Text(song.artist).font(.caption).foregroundStyle(Theme.sub)
+            }
+            Spacer()
+            if isCurrent {
+                HStack(spacing: 3) {
+                    Image(systemName: "waveform").font(.caption2).foregroundStyle(Theme.green)
+                    Text("正在播放").font(.caption2).foregroundStyle(Theme.green)
+                }
+            }
+            if song.remoteURL != nil {
+                Image(systemName: "cloud").font(.caption).foregroundStyle(Theme.accent)
+            }
+            Text(song.durationText).font(.caption.monospacedDigit()).foregroundStyle(Theme.sub)
+        }
+        .padding(12)
+        .background(isCurrent ? Theme.accent.opacity(0.16) : Theme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(isCurrent ? Theme.accent.opacity(0.5) : .clear, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if editing { toggleSelect(song.id) }
+            else { state.playFromList(song, categoryId: categoryId) }
+        }
+    }
+
+    // MARK: - 网格单元
+    private func folderGridCell(_ item: WebDAVItem) -> some View {
+        Button { state.enterWebDAVFolder(categoryId, item: item) } label: {
+            VStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12).fill(Theme.accent.opacity(0.12))
+                    Image(systemName: "folder.fill").font(.system(size: 34)).foregroundStyle(Theme.accent)
+                }
+                .frame(height: 84)
+                Text(item.name).font(.caption.weight(.semibold)).foregroundStyle(.white)
+                    .lineLimit(2).multilineTextAlignment(.center)
+            }
+            .padding(10)
+            .background(Theme.card2)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func songGridCell(_ song: Song) -> some View {
+        let isCurrent = state.currentSong?.id == song.id
+        return VStack(spacing: 6) {
+            ZStack(alignment: .bottomTrailing) {
+                if song.isVideo {
+                    VideoThumbnail(song: song)
+                        .frame(height: 84)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10).fill(Theme.card)
+                        if let img = state.artwork(for: song) {
+                            Image(uiImage: img).resizable().scaledToFill()
+                                .frame(height: 84).clipShape(RoundedRectangle(cornerRadius: 10))
+                        } else {
+                            Image(systemName: "music.note").font(.system(size: 30)).foregroundStyle(Theme.sub)
+                        }
+                    }
+                    .frame(height: 84)
+                }
+                if song.isVideo {
+                    Image(systemName: "play.circle.fill").font(.title3).foregroundStyle(.white)
+                        .shadow(radius: 3).padding(6)
+                }
+            }
+            Text(song.title).font(.caption.weight(.semibold)).foregroundStyle(.white)
+                .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+            if isCurrent {
+                Text("正在播放").font(.caption2).foregroundStyle(Theme.green)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(8)
+        .background(isCurrent ? Theme.accent.opacity(0.16) : Theme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(isCurrent ? Theme.accent.opacity(0.5) : .clear, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { state.playFromList(song, categoryId: categoryId) }
     }
 
     /// 关闭媒体列表，返回「媒体分类」主页；同时清空网络导航栈，下次进入从根目录开始
@@ -706,6 +839,59 @@ struct CategorySongsView: View {
 
     private func toggleSelect(_ id: UUID) {
         if selected.contains(id) { selected.remove(id) } else { selected.insert(id) }
+    }
+}
+
+// MARK: - 视频缩略图（自动生成首帧；本地用本地文件，网络尝试缓存/远端）
+private struct VideoThumbnail: View {
+    @EnvironmentObject var state: AppState
+    let song: Song
+    @State private var image: UIImage?
+
+    var body: some View {
+        ZStack {
+            if let img = image {
+                Image(uiImage: img).resizable().scaledToFill()
+            } else {
+                Rectangle().fill(Theme.card2)
+                Image(systemName: "video.fill").font(.title3).foregroundStyle(Theme.accent.opacity(0.7))
+            }
+        }
+        .onAppear { generate() }
+    }
+
+    private func generate() {
+        guard image == nil else { return }
+        guard let url = thumbnailURL() else { return }
+        let asset = AVAsset(url: url)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 200, height: 200)
+        let time = CMTime(seconds: 1, preferredTimescale: 600)
+        gen.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { _, cg, _, _, _ in
+            if let cg = cg {
+                let ui = UIImage(cgImage: cg)
+                DispatchQueue.main.async { self.image = ui }
+            }
+        }
+    }
+
+    private func thumbnailURL() -> URL? {
+        // 本地文件
+        if let name = song.fileName {
+            let local = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("imported", isDirectory: true).appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: local.path) { return local }
+        }
+        // 网络缓存
+        if let remote = song.remoteURL {
+            // 通过 AppState 的缓存映射查找（若命中）
+            if let cached = state.webdavCacheMap[remote], FileManager.default.fileExists(atPath: cached) {
+                return URL(fileURLWithPath: cached)
+            }
+            return URL(string: remote)
+        }
+        return nil
     }
 }
 

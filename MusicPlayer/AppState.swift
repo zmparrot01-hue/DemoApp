@@ -499,7 +499,8 @@ class AppState: ObservableObject {
                             quality: isVideo ? "SMB · 网络视频" : "SMB · 网络音频",
                             remoteURL: urlString,
                             isVideo: isVideo,
-                            sourceType: "smb"
+                            sourceType: "smb",
+                            fileDate: item.modifiedDate
                         )
                         newSongs.append(song)
                     }
@@ -560,7 +561,8 @@ class AppState: ObservableObject {
                             quality: isVideo ? "WebDAV · 网络视频" : (Song.isMediaFile(item.name) ? "WebDAV · 网络音频" : "WebDAV · 文件"),
                             remoteURL: urlString,
                             isVideo: isVideo,
-                            sourceType: "webdav"
+                            sourceType: "webdav",
+                            fileDate: item.modifiedDate
                         )
                         newSongs.append(song)
                     }
