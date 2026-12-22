@@ -23,7 +23,7 @@
 		1B000000000000000000103 /* SubtitleService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B000000000000000000102 /* SubtitleService.swift */; };
 		1B000000000000000000105 /* SMBApiService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B000000000000000000104 /* SMBApiService.swift */; };
 		1B000000000000000000107 /* VideoPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B000000000000000000106 /* VideoPlayerView.swift */; };
-		1B000000000000000000109 /* FSVideoPlayerAdapter.m in Sources */ = {isa = PBXBuildFile; fileRef = 1B00000000000000000010E /* FSVideoPlayerAdapter.m */; };
+		1B000000000000000000111 /* FSVideoPlayerAdapter.m in Sources */ = {isa = PBXBuildFile; fileRef = 1B00000000000000000010E /* FSVideoPlayerAdapter.m */; };
 		1B00000000000000000001A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 1B00000000000000000002B /* Assets.xcassets */; };
 		1B00000000000000000010C /* FSPlayer in Frameworks */ = {isa = PBXBuildFile; productRef = 1B00000000000000000010A /* FSPlayer */; };
 		1B00000000000000000010D /* SMBClient in Frameworks */ = {isa = PBXBuildFile; productRef = 1B00000000000000000010B /* SMBClient */; };
@@ -204,7 +204,7 @@
 				1B000000000000000000103 /* SubtitleService.swift in Sources */,
 				1B000000000000000000105 /* SMBApiService.swift in Sources */,
 				1B000000000000000000107 /* VideoPlayerView.swift in Sources */,
-				1B000000000000000000109 /* FSVideoPlayerAdapter.m in Sources */,
+				1B000000000000000000111 /* FSVideoPlayerAdapter.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
