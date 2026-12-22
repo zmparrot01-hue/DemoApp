@@ -407,22 +407,40 @@ struct CategorySongsView: View {
     private var songs: [Song] { category?.songs ?? [] }
     private var isWebDAV: Bool { category?.source == .webdav }
     private var isLoading: Bool { state.webdavLoadingCategoryId == categoryId }
+    private var inSubfolder: Bool { !(state.webdavPathStacks[categoryId]?.isEmpty ?? true) }
+    private var folders: [WebDAVItem] {
+        isWebDAV ? (state.webdavFolderItems[categoryId]?.filter { $0.isDirectory } ?? []) : []
+    }
 
     var body: some View {
         ZStack {
             Theme.bg.ignoresSafeArea()
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.title3.weight(.semibold)).foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(Theme.card).clipShape(Circle())
+                    Button {
+                        if isWebDAV && inSubfolder {
+                            state.goUpWebDAVFolder(categoryId)
+                        } else {
+                            dismiss()
+                        }
+                    } label: {
+                        HStack(spacing: 2) {
+                            Image(systemName: "chevron.left")
+                                .font(.title3.weight(.semibold)).foregroundStyle(.white)
+                            if isWebDAV && inSubfolder {
+                                Text("上一级").font(.caption).foregroundStyle(.white)
+                            }
+                        }
+                        .frame(minWidth: 36, minHeight: 36)
+                        .background(Theme.card).clipShape(Capsule())
+                        .padding(.leading, isWebDAV && inSubfolder ? -8 : 0)
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(category?.name ?? "分类").font(.title3.bold()).foregroundStyle(.white)
-                        Text("\(songs.count) 首歌曲\(isWebDAV ? " · WebDAV" : "")")
+                        Text(isWebDAV ? "\(songs.count) 首 · \(state.webdavPathText(categoryId))"
+                                      : "\(songs.count) 首歌曲")
                             .font(.caption).foregroundStyle(Theme.sub)
+                            .lineLimit(1)
                     }
                     Spacer()
                     if isWebDAV {
@@ -462,7 +480,28 @@ struct CategorySongsView: View {
 
                 ScrollView {
                     LazyVStack(spacing: 10) {
+                        // WebDAV 文件夹：点击进入，左上角可返回上一级
+                        ForEach(folders) { item in
+                            Button { state.enterWebDAVFolder(categoryId, item: item) } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "folder.fill")
+                                        .font(.title3).foregroundStyle(Theme.accent)
+                                        .frame(width: 34, height: 34)
+                                        .background(Theme.accent.opacity(0.12))
+                                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                                    Text(item.name).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                    Spacer()
+                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.sub)
+                                }
+                                .padding(12)
+                                .background(Theme.card2)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
                         ForEach(songs) { song in
+                            let isCurrent = state.currentSong?.id == song.id
                             HStack(spacing: 12) {
                                 if editing {
                                     Image(systemName: selected.contains(song.id) ? "checkmark.circle.fill" : "circle")
@@ -476,21 +515,31 @@ struct CategorySongsView: View {
                                     Text(song.artist).font(.caption).foregroundStyle(Theme.sub)
                                 }
                                 Spacer()
+                                if isCurrent {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "waveform").font(.caption2).foregroundStyle(Theme.green)
+                                        Text("正在播放").font(.caption2).foregroundStyle(Theme.green)
+                                    }
+                                }
                                 if song.remoteURL != nil {
                                     Image(systemName: "cloud").font(.caption).foregroundStyle(Theme.accent)
                                 }
                                 Text(song.durationText).font(.caption.monospacedDigit()).foregroundStyle(Theme.sub)
                             }
                             .padding(12)
-                            .background(Theme.card)
+                            .background(isCurrent ? Theme.accent.opacity(0.16) : Theme.card)
                             .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .stroke(isCurrent ? Theme.accent.opacity(0.5) : .clear, lineWidth: 1)
+                            )
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 if editing { toggleSelect(song.id) }
                                 else { state.play(song) }
                             }
                         }
-                        if songs.isEmpty && !isLoading {
+                        if songs.isEmpty && folders.isEmpty && !isLoading {
                             VStack(spacing: 10) {
                                 Image(systemName: "music.note.list")
                                     .font(.system(size: 40)).foregroundStyle(Theme.sub.opacity(0.6))
@@ -535,6 +584,7 @@ struct CategorySongsView: View {
                 }
             }
         }
+        .onAppear { if isWebDAV { state.reloadWebDAVCategory(categoryId) } }
     }
 
     private func toggleSelect(_ id: UUID) {

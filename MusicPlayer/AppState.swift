@@ -9,6 +9,7 @@ import Foundation
 import Combine
 import AVFoundation
 import CoreMedia
+import MediaPlayer
 import UIKit
 
 class AppState: ObservableObject {
@@ -45,6 +46,9 @@ class AppState: ObservableObject {
     @Published var webdavMessages: [UUID: String] = [:]
     /// 封面缓存更新版本号，用于驱动 SwiftUI 刷新
     @Published var artworkVersion: Int = 0
+    /// WebDAV 目录浏览：每个分类当前所在的子目录栈 / 该目录原始条目（含文件夹）
+    @Published var webdavPathStacks: [UUID: [String]] = [:]
+    @Published var webdavFolderItems: [UUID: [WebDAVItem]] = [:]
 
     /// remoteURL -> 本地缓存文件路径
     var webdavCacheMap: [String: String] = [:]
@@ -58,6 +62,7 @@ class AppState: ObservableObject {
     private var volumeObservation: NSKeyValueObservation?
     private var categoryGateSink: AnyCancellable?
     private var lanServerCancellable: AnyCancellable?
+    private var remoteTargets: [Any] = []
     private var artworkCache: [String: UIImage] = [:]
     private var pendingArtwork: [UUID: UIImage] = [:]
     private var missingArtwork: Set<UUID> = []
@@ -78,6 +83,8 @@ class AppState: ObservableObject {
 
     init() {
         setupAudioSession()
+        setupRemoteCommands()
+        setupAudioInterruptions()
         loadOrSeed()
         setupProgressTimer()
         setupStopTimer()
@@ -106,11 +113,108 @@ class AppState: ObservableObject {
         }
     }
 
+    // MARK: - 后台播放 / 系统媒体控件（灵动岛、锁屏、控制中心）
+    private func setupRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        let play = center.playCommand.addTarget { [weak self] _ in
+            guard let self = self, self.currentSong != nil, !self.isPlaying else { return .commandFailed }
+            self.togglePlay()
+            return .success
+        }
+        if let t = play { remoteTargets.append(t) }
+        let pause = center.pauseCommand.addTarget { [weak self] _ in
+            guard let self = self, self.isPlaying else { return .commandFailed }
+            self.togglePlay()
+            return .success
+        }
+        if let t = pause { remoteTargets.append(t) }
+        let toggle = center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            guard let self = self, self.currentSong != nil else { return .commandFailed }
+            self.togglePlay()
+            return .success
+        }
+        if let t = toggle { remoteTargets.append(t) }
+        let next = center.nextTrackCommand.addTarget { [weak self] _ in
+            guard let self = self, self.currentSong != nil else { return .commandFailed }
+            self.playNext()
+            return .success
+        }
+        if let t = next { remoteTargets.append(t) }
+        let prev = center.previousTrackCommand.addTarget { [weak self] _ in
+            guard let self = self, self.currentSong != nil else { return .commandFailed }
+            self.playPrevious()
+            return .success
+        }
+        if let t = prev { remoteTargets.append(t) }
+        let seek = center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let self = self,
+                  let e = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let dur = self.durationSeconds > 0 ? self.durationSeconds : (self.currentSong?.duration ?? 0)
+            self.seek(to: dur > 0 ? e.positionTime / dur : 0)
+            return .success
+        }
+        if let t = seek { remoteTargets.append(t) }
+    }
+
+    /// 中断（来电等）结束后自动恢复播放；切后台时重新激活音频会话并刷新媒体信息
+    private func setupAudioInterruptions() {
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self = self,
+                  let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            switch type {
+            case .began:
+                self.player?.pause()
+            case .ended:
+                if self.isPlaying {
+                    try? AVAudioSession.sharedInstance().setActive(
+                        true, options: .notifyOthersOnDeactivation
+                    )
+                    self.player?.play()
+                }
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            try? AVAudioSession.sharedInstance().setActive(true)
+            self?.updateNowPlayingInfo()
+        }
+    }
+
+    /// 写入系统 Now Playing 信息：锁屏与灵动岛显示封面/标题，并被远程控制指令读取
+    private func updateNowPlayingInfo() {
+        guard let song = currentSong else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        let dur = durationSeconds > 0 ? durationSeconds : song.duration
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: song.title,
+            MPMediaItemPropertyArtist: song.artist,
+            MPMediaItemPropertyAlbumTitle: song.album,
+            MPMediaItemPropertyPlaybackDuration: dur,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: playedSeconds,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
+        ]
+        if let art = artwork(for: song) {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: art.size) { _ in art }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
     // MARK: - 分类
     var currentCategory: Category? {
         categories.first { $0.id == currentCategoryId }
     }
     var hasEnteredCategory: Bool { currentCategory != nil }
+    /// 只有本地分类才能作为上传目标（WebDAV 分类无法上传，故不纳入导入流程）
+    var hasImportableCategory: Bool {
+        guard let cid = currentCategoryId else { return false }
+        return categories.contains { $0.id == cid && $0.source == .local }
+    }
     var currentSongs: [Song] { currentCategory?.songs ?? [] }
     var allSongs: [Song] { categories.flatMap { $0.songs } }
 
@@ -234,16 +338,28 @@ class AppState: ObservableObject {
         loadWebDAVCategory(id)
     }
 
-    /// 加载 WebDAV 目录下的音频文件到分类
+    /// WebDAV 当前所在目录（基础路径 + 已进入的子目录）
+    private func webdavConfigAtCurrentPath(_ id: UUID, base: WebDAVConfig) -> WebDAVConfig {
+        var cfg = base
+        let stack = webdavPathStacks[id] ?? []
+        guard !stack.isEmpty else { return cfg }
+        var p = cfg.path
+        if !p.hasSuffix("/") { p += "/" }
+        cfg.path = p + stack.joined(separator: "/")
+        return cfg
+    }
+
+    /// 加载当前 WebDAV 目录（音频作为歌曲，文件夹单独展示供进入）
     func loadWebDAVCategory(_ id: UUID) {
         guard let cat = categories.first(where: { $0.id == id }),
-              cat.source == .webdav, let config = cat.webdav else { return }
+              cat.source == .webdav, let baseConfig = cat.webdav else { return }
+        let config = webdavConfigAtCurrentPath(id, base: baseConfig)
         webdavLoadingCategoryId = id
         webdavLoadProgress = 0
         webdavError = ""
         webdavMessages[id] = "正在连接 WebDAV 并扫描目录…"
 
-        WebDAVService.listAudioFiles(config: config) { [weak self] result in
+        WebDAVService.listItems(config: config) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.webdavLoadingCategoryId = nil
@@ -254,10 +370,12 @@ class AppState: ObservableObject {
                     self.toastMessage = "WebDAV 加载失败：\(err.localizedDescription)"
                 case .success(let items):
                     guard let idx = self.categories.firstIndex(where: { $0.id == id }) else { return }
+                    self.webdavFolderItems[id] = items
+                    let audioItems = items.filter { !$0.isDirectory }
                     // 用远端 URL 作为唯一标识，避免重复加载
                     let existing = Set(self.categories[idx].songs.compactMap { $0.remoteURL })
                     var newSongs: [Song] = []
-                    for item in items {
+                    for item in audioItems {
                         let urlString = WebDAVService.remoteURLString(for: item, config: config)
                         if existing.contains(urlString) { continue }
                         let name = (item.name as NSString).deletingPathExtension
@@ -273,11 +391,43 @@ class AppState: ObservableObject {
                     }
                     self.categories[idx].songs = newSongs
                     self.save()
-                    self.webdavMessages[id] = "连接成功 · 找到 \(newSongs.count) 首音频"
+                    let folderCount = items.count - audioItems.count
+                    self.webdavMessages[id] = "连接成功 · \(newSongs.count) 首音频 / \(folderCount) 个文件夹"
                     self.toastMessage = "已加载 \(newSongs.count) 首网络音频"
                 }
             }
         }
+    }
+
+    /// 进入 WebDAV 子文件夹
+    func enterWebDAVFolder(_ id: UUID, item: WebDAVItem) {
+        guard item.isDirectory else { return }
+        let decoded = item.href.removingPercentEncoding ?? item.href
+        let name = (decoded as NSString).lastPathComponent
+        guard !name.isEmpty else { return }
+        var stack = webdavPathStacks[id] ?? []
+        stack.append(name)
+        webdavPathStacks[id] = stack
+        loadWebDAVCategory(id)
+    }
+
+    /// 返回 WebDAV 上一级目录
+    func goUpWebDAVFolder(_ id: UUID) {
+        var stack = webdavPathStacks[id] ?? []
+        guard !stack.isEmpty else { return }
+        stack.removeLast()
+        webdavPathStacks[id] = stack
+        loadWebDAVCategory(id)
+    }
+
+    /// 当前 WebDAV 目录的可读路径
+    func webdavPathText(_ id: UUID) -> String {
+        guard let cat = categories.first(where: { $0.id == id }), let config = cat.webdav else { return "" }
+        let stack = webdavPathStacks[id] ?? []
+        guard !stack.isEmpty else { return config.path }
+        var p = config.path
+        if !p.hasSuffix("/") { p += "/" }
+        return p + stack.joined(separator: "/")
     }
 
     /// 删除分类：仅当分类下没有音乐时允许
@@ -324,18 +474,25 @@ class AppState: ObservableObject {
         }
     }
 
-    /// 局域网上传回调：把已写到 Documents 根目录的文件纳入当前分类
+    /// 局域网上传回调：后台解析元数据并纳入当前本地分类（不阻塞上传响应）
     func handleLANUpload(fileURL: URL) {
-        guard let cid = currentCategoryId else {
+        guard let cid = currentCategoryId,
+              categories.contains(where: { $0.id == cid && $0.source == .local }) else {
             try? FileManager.default.removeItem(at: fileURL)
-            toastMessage = "请先创建并进入一个分类"
+            toastMessage = "请先创建并进入一个本地分类"
             return
         }
-        if let song = importOne(url: fileURL) {
-            addSongs([song], to: cid)
-            toastMessage = "已导入「\(song.title)」到「\(currentCategory?.name ?? "")」"
-        } else {
-            try? FileManager.default.removeItem(at: fileURL)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            let song = self.importOne(url: fileURL)
+            DispatchQueue.main.async {
+                if let song = song {
+                    self.addSongs([song], to: cid)
+                    self.toastMessage = "已导入「\(song.title)」到「\(self.currentCategory?.name ?? "")」"
+                } else {
+                    try? FileManager.default.removeItem(at: fileURL)
+                }
+            }
         }
     }
 
@@ -378,7 +535,7 @@ class AppState: ObservableObject {
             let artName = "\(UUID().uuidString).jpg"
             if (try? jpg.write(to: artworkDir.appendingPathComponent(artName))) != nil {
                 artworkFile = artName
-                artworkCache[artName] = img
+                // 不在后台直接写 artworkCache（可能多线程竞争），显示时按需从磁盘加载
             }
         }
 
@@ -479,6 +636,7 @@ class AppState: ObservableObject {
         progress = 0
         durationSeconds = song.duration
         isPlaying = true
+        updateNowPlayingInfo()
 
         if let remote = song.remoteURL, let config = webdavConfig(for: song) {
             // WebDAV 网络音频：优先用已缓存文件，否则下载
@@ -535,6 +693,7 @@ class AppState: ObservableObject {
             p.play()
             player = p
             durationSeconds = p.duration > 0 ? p.duration : fallbackDuration
+            updateNowPlayingInfo()
         } catch {
             player = nil
             toastMessage = "无法播放该文件：\(error.localizedDescription)"
@@ -555,10 +714,12 @@ class AppState: ObservableObject {
         guard currentSong != nil else { return }
         isPlaying.toggle()
         if isPlaying {
+            try? AVAudioSession.sharedInstance().setActive(true)
             player?.play()
         } else {
             player?.pause()
         }
+        updateNowPlayingInfo()
     }
 
     func stopPlayback() {
@@ -568,6 +729,7 @@ class AppState: ObservableObject {
         playedSeconds = 0
         progress = 0
         currentSong = nil
+        updateNowPlayingInfo()
     }
 
     func playNext(auto: Bool = false) {
@@ -662,6 +824,7 @@ class AppState: ObservableObject {
         if let p = player, dur > 0 {
             p.currentTime = value * dur
         }
+        updateNowPlayingInfo()
     }
 
     func setVolume(_ value: Double) {
@@ -693,6 +856,7 @@ class AppState: ObservableObject {
                         self.playNext(auto: true)
                     }
                 }
+                self.updateNowPlayingInfo()
             }
     }
 
@@ -721,6 +885,7 @@ class AppState: ObservableObject {
                 if remain <= 0 {
                     self.player?.pause()
                     self.isPlaying = false
+                    self.updateNowPlayingInfo()
                     self.autoStop = .disabled
                     self.remainingSeconds = 0
                     self.toastMessage = "已到设定时间，播放已暂停"
@@ -763,7 +928,7 @@ class AppState: ObservableObject {
 
     private func syncLANUploadGate() {
         let cid = currentCategoryId
-        let valid = cid != nil && categories.contains { $0.id == cid }
+        let valid = cid != nil && categories.contains { $0.id == cid && $0.source == .local }
         lanServer.uploadEnabled = valid
         if !valid && (lanServer.isRunning || lanServer.isStarting) {
             lanServer.stop()

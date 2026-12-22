@@ -312,6 +312,7 @@ class LANServer: ObservableObject {
         parts = parts.filter { $0.count > 0 && !$0.starts(with: Data("--".utf8)) }
 
         var saved = 0
+        var savedURLs: [URL] = []
         for part in parts {
             if let (filename, fileData) = Self.parsePart(part), !fileData.isEmpty {
                 let safeName = filename.isEmpty ? "\(UUID().uuidString).mp3" : filename
@@ -320,17 +321,24 @@ class LANServer: ObservableObject {
                 do {
                     try fileData.write(to: saveURL)
                     saved += 1
+                    savedURLs.append(saveURL)
                     DispatchQueue.main.async {
                         self.uploadingName = safeName
                         self.lastMessage = "已接收：\(safeName)"
                     }
-                    onFileUploaded?(saveURL)
                 } catch {
                     DispatchQueue.main.async { self.lastMessage = "保存失败：\(error.localizedDescription)" }
                 }
             }
         }
         DispatchQueue.main.async { self.uploadProgress = saved > 0 ? 1.0 : 0 }
+        // 先返回 HTTP 响应让浏览器进度到 100%，元数据解析放到后台，
+        // 避免上传卡在 99% 等 AVAsset 读取封面/时长
+        if !savedURLs.isEmpty {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                for url in savedURLs { self?.onFileUploaded?(url) }
+            }
+        }
         return saved > 0
     }
 

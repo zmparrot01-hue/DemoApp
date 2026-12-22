@@ -13,11 +13,11 @@ struct NowPlayingView: View {
     @EnvironmentObject var state: AppState
 
     var body: some View {
-        ZStack {
-            Theme.bg.ignoresSafeArea()
-            ScrollView {
-                VStack(spacing: 18) {
-                    // 顶部标题
+        GeometryReader { geo in
+            ZStack {
+                Theme.bg.ignoresSafeArea()
+                VStack(spacing: 10) {
+                    // 顶部标题（不再显示本地扬声器标识）
                     HStack {
                         HStack(spacing: 10) {
                             Image(systemName: "music.note")
@@ -32,23 +32,17 @@ struct NowPlayingView: View {
                             }
                         }
                         Spacer()
-                        Label("本地扬声器", systemImage: "speaker.wave.2.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Theme.green)
-                            .padding(.horizontal, 12).padding(.vertical, 7)
-                            .background(Theme.green.opacity(0.12))
-                            .clipShape(Capsule())
                     }
                     .padding(.horizontal, 20)
 
-                    // 封面：遮盖层 + 圆形光盘内部旋转
+                    // 封面：按屏幕高度自适应，压缩高度让自动停止区域完整显示
                     AlbumArt(
                         title: state.currentSong?.title ?? "慕音",
                         image: state.currentSong.flatMap { state.artwork(for: $0) },
-                        size: 250,
+                        size: coverSize(for: geo.size.height),
                         rotating: state.isPlaying
                     )
-                    .padding(.top, 6)
+                    .padding(.top, 2)
 
                     // 歌曲信息
                     HStack(alignment: .center) {
@@ -146,6 +140,12 @@ struct NowPlayingView: View {
                 }
             }
         }
+    }
+
+    /// 封面尺寸随屏幕高度自适应：大屏不超过 190，小屏最小 130，
+    /// 保证自动停止区域不需要滚动就能完整显示
+    private func coverSize(for height: CGFloat) -> CGFloat {
+        min(190, max(130, height * 0.25))
     }
 
     private func shortModeText(_ mode: PlayMode) -> String {

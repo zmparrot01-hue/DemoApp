@@ -33,13 +33,13 @@ struct UploadView: View {
                     }
 
                     // 未创建 / 未进入分类时的锁定提示
-                    if !state.hasEnteredCategory {
+                    if !state.hasImportableCategory {
                         VStack(spacing: 10) {
                             HStack(spacing: 10) {
                                 Image(systemName: "lock.fill").foregroundStyle(Theme.accent)
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text("请先新建并进入分类").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                                    Text("没有分类时无法开启上传服务，避免上传的音乐无处归属")
+                                    Text("请先新建并进入本地分类").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                    Text("WebDAV 分类无法上传，请选择本地分类后再开启上传服务")
                                         .font(.caption).foregroundStyle(Theme.sub)
                                 }
                                 Spacer()
@@ -61,7 +61,7 @@ struct UploadView: View {
                     // 当前分类（点击切换）
                     Button { state.showCategoryPickerForImport = true } label: {
                         HStack(spacing: 10) {
-                            Image(systemName: "folder.fill").foregroundStyle(state.hasEnteredCategory ? Theme.accent : Theme.sub)
+                            Image(systemName: "folder.fill").foregroundStyle(state.hasImportableCategory ? Theme.accent : Theme.sub)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("当前分类 · 点击切换").font(.caption).foregroundStyle(Theme.sub)
                                 Text(state.currentCategory?.name ?? "尚未选择分类")
@@ -140,7 +140,7 @@ struct UploadView: View {
                             .background((state.lanServer.isRunning ? AnyShapeStyle(Theme.red) : AnyShapeStyle(Theme.gradient())))
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                         }
-                        .disabled(!state.hasEnteredCategory)
+                        .disabled(!state.hasImportableCategory)
 
                         Text(state.lanServer.lastMessage.isEmpty
                              ? "开启后，同一 Wi-Fi 的设备用浏览器访问上面的地址即可上传"
@@ -194,15 +194,15 @@ struct UploadView: View {
                             .padding(.vertical, 22)
                         }
                         .buttonStyle(.plain)
-                        .disabled(!state.hasEnteredCategory)
-                        .opacity(state.hasEnteredCategory ? 1 : 0.45)
+                        .disabled(!state.hasImportableCategory)
+                        .opacity(state.hasImportableCategory ? 1 : 0.45)
                         .background(Theme.card2.opacity(0.4))
                         .clipShape(RoundedRectangle(cornerRadius: 14))
                         .overlay(
                             RoundedRectangle(cornerRadius: 14)
                                 .stroke(Theme.accent.opacity(0.5), style: StrokeStyle(lineWidth: 1.5, dash: [6]))
                         )
-                        if state.hasEnteredCategory {
+                        if state.hasImportableCategory {
                             Text("导入的音乐将归入「\(state.currentCategory?.name ?? "")」")
                                 .font(.caption).foregroundStyle(Theme.green)
                         } else {
@@ -239,13 +239,16 @@ private struct ImportCategoryPicker: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) var dismiss
 
+    /// 只列出本地分类：WebDAV 分类无法作为上传目标
+    private var localCategories: [Category] { state.categories.filter { $0.source == .local } }
+
     var body: some View {
         NavigationStack {
             ZStack {
                 Theme.bg.ignoresSafeArea()
                 ScrollView {
                     VStack(spacing: 10) {
-                        ForEach(state.categories) { cat in
+                        ForEach(localCategories) { cat in
                             Button {
                                 state.enterCategory(cat.id)
                                 dismiss()
@@ -273,11 +276,11 @@ private struct ImportCategoryPicker: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        if state.categories.isEmpty {
+                        if localCategories.isEmpty {
                             VStack(spacing: 10) {
                                 Image(systemName: "folder.badge.plus")
                                     .font(.system(size: 36)).foregroundStyle(Theme.sub)
-                                Text("还没有分类，请先在「音乐分类」中新建")
+                                Text("还没有本地分类，请先在「音乐分类」中新建")
                                     .font(.caption).foregroundStyle(Theme.sub)
                             }
                             .frame(maxWidth: .infinity).padding(.vertical, 40)

@@ -139,8 +139,8 @@ class WebDAVService {
         }.resume()
     }
 
-    // MARK: - 列出目录音频（PROPFIND Depth:1）
-    static func listAudioFiles(config: WebDAVConfig, completion: @escaping (Result<[WebDAVItem], Error>) -> Void) {
+    // MARK: - 列出目录全部条目（音频 + 文件夹，PROPFIND Depth:1）
+    static func listItems(config: WebDAVConfig, completion: @escaping (Result<[WebDAVItem], Error>) -> Void) {
         guard let url = makeURL(config) else {
             completion(.failure(davError(-1, "地址无效")))
             return
@@ -171,9 +171,19 @@ class WebDAVService {
                 completion(.failure(davError(-3, "已连接，但服务器返回的目录格式无法解析，请检查 WebDAV 服务类型")))
                 return
             }
-            let audio = items.filter { !$0.isDirectory && isAudioFile($0.name) }
-            completion(.success(audio))
+            completion(.success(items))
         }.resume()
+    }
+
+    /// 仅列出音频文件（供不需要目录浏览的调用方使用）
+    static func listAudioFiles(config: WebDAVConfig, completion: @escaping (Result<[WebDAVItem], Error>) -> Void) {
+        listItems(config: config) { result in
+            switch result {
+            case .failure(let err): completion(.failure(err))
+            case .success(let items):
+                completion(.success(items.filter { !$0.isDirectory && isAudioFile($0.name) }))
+            }
+        }
     }
 
     // MARK: - 下载音频到本地
