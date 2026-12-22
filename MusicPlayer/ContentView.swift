@@ -20,15 +20,19 @@ struct ContentView: View {
     }
 
     var body: some View {
-        TabView {
+        TabView(selection: $state.selectedTab) {
             NowPlayingView()
                 .tabItem { Label("正在播放", systemImage: "music.note") }
+                .tag(0)
             QueueView()
                 .tabItem { Label("播放队列", systemImage: "list.bullet") }
+                .tag(1)
             CategoriesView()
                 .tabItem { Label("音乐分类", systemImage: "folder") }
+                .tag(2)
             UploadView()
                 .tabItem { Label("音乐导入", systemImage: "square.and.arrow.up") }
+                .tag(3)
         }
         .tint(Theme.accent)
         .fullScreenCover(isPresented: $state.showAutoStop) {

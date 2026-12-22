@@ -32,9 +32,10 @@ class AppState: ObservableObject {
     @Published var showAutoStop = false
     @Published var remainingSeconds: Int = 0
 
-    // 局域网上传
+    // 局域网上传 / 标签栏
     @Published var showCategoryPickerForImport = false
     @Published var toastMessage: String = ""
+    @Published var selectedTab: Int = 0
 
     // WebDAV
     @Published var webdavLoadingCategoryId: UUID? = nil
@@ -50,6 +51,8 @@ class AppState: ObservableObject {
     private var player: AVAudioPlayer?
     private var progressTimer: AnyCancellable?
     private var stopTimer: AnyCancellable?
+    private var volumeObservation: NSKeyValueObservation?
+    private var categoryGateSink: AnyCancellable?
     private var artworkCache: [String: UIImage] = [:]
 
     private let saveKey = "music_player_state_v2"
@@ -72,6 +75,7 @@ class AppState: ObservableObject {
         setupProgressTimer()
         setupStopTimer()
         setupLANServer()
+        setupCategoryGate()
     }
 
     private func setupAudioSession() {
@@ -79,6 +83,12 @@ class AppState: ObservableObject {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [])
             try session.setActive(true)
+            // 实时监听手机物理音量键与系统音量变化，让界面音量始终与手机同步
+            volumeObservation = session.observe(\.outputVolume, options: [.initial, .new]) { [weak self] sess, _ in
+                DispatchQueue.main.async {
+                    self?.volume = Double(sess.outputVolume)
+                }
+            }
         } catch {
             // 播放时系统会再次激活，此处仅做最佳努力
         }
@@ -146,6 +156,59 @@ class AppState: ObservableObject {
                     self.loadWebDAVCategory(cat.id)
                 case .failure(let err):
                     finish(false, nil, err.localizedDescription)
+                }
+            }
+        }
+    }
+
+    /// 修改分类名称（本地 / WebDAV 通用）
+    func updateCategory(id: UUID, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = categories.firstIndex(where: { $0.id == id }) else { return }
+        categories[idx].name = trimmed
+        save()
+    }
+
+    /// 修改 WebDAV 分类配置：先测试连接，成功后保存并重新加载目录音频
+    func updateWebDAVCategory(id: UUID, name: String, config: WebDAVConfig,
+                              completion: @escaping (Bool, String) -> Void) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            completion(false, "分类名称不能为空")
+            return
+        }
+        let lock = NSLock()
+        var finished = false
+        let finish: (Bool, String) -> Void = { ok, msg in
+            lock.lock()
+            if finished { lock.unlock(); return }
+            finished = true
+            lock.unlock()
+            completion(ok, msg)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) {
+            finish(false, "连接超时（12 秒），请检查主机地址、端口与网络")
+        }
+        WebDAVService.testConnection(config: config) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else {
+                    finish(false, "页面已关闭，请重试")
+                    return
+                }
+                switch result {
+                case .success:
+                    guard let idx = self.categories.firstIndex(where: { $0.id == id }) else {
+                        finish(false, "分类不存在")
+                        return
+                    }
+                    self.categories[idx].name = trimmed
+                    self.categories[idx].webdav = config
+                    self.save()
+                    finish(true, "保存成功，正在重新加载目录音频…")
+                    self.loadWebDAVCategory(id)
+                case .failure(let err):
+                    finish(false, err.localizedDescription)
                 }
             }
         }
@@ -246,11 +309,15 @@ class AppState: ObservableObject {
     /// 局域网上传回调：把已写到 Documents 根目录的文件纳入当前分类
     func handleLANUpload(fileURL: URL) {
         guard let cid = currentCategoryId else {
-            toastMessage = "请先进入一个分类"
+            try? FileManager.default.removeItem(at: fileURL)
+            toastMessage = "请先创建并进入一个分类"
             return
         }
         if let song = importOne(url: fileURL) {
             addSongs([song], to: cid)
+            toastMessage = "已导入「\(song.title)」到「\(currentCategory?.name ?? "")」"
+        } else {
+            try? FileManager.default.removeItem(at: fileURL)
         }
     }
 
@@ -394,7 +461,8 @@ class AppState: ObservableObject {
     private func playLocalFile(_ url: URL, fallbackDuration: Double) {
         do {
             let p = try AVAudioPlayer(contentsOf: url)
-            p.volume = Float(volume)
+            // 音量完全交由系统音量（MPVolumeView / 物理音量键）控制，避免二次衰减导致调节无效
+            p.volume = 1.0
             p.prepareToPlay()
             p.play()
             player = p
@@ -615,6 +683,25 @@ class AppState: ObservableObject {
         }
     }
 
+    /// 只有已创建并选中分类时才允许局域网上传；分类消失时自动停止服务
+    private func setupCategoryGate() {
+        syncLANUploadGate()
+        categoryGateSink = Publishers.CombineLatest($categories, $currentCategoryId)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _, _ in
+                self?.syncLANUploadGate()
+            }
+    }
+
+    private func syncLANUploadGate() {
+        let cid = currentCategoryId
+        let valid = cid != nil && categories.contains { $0.id == cid }
+        lanServer.uploadEnabled = valid
+        if !valid && (lanServer.isRunning || lanServer.isStarting) {
+            lanServer.stop()
+        }
+    }
+
     // MARK: - 持久化
     private func save() {
         let data = try? JSONEncoder().encode(StateSnapshot(
@@ -637,7 +724,8 @@ class AppState: ObservableObject {
             currentCategoryId = snap.currentCategoryId
             autoStop = snap.autoStop
             customHours = snap.customHours
-            volume = snap.volume
+            // 音量以手机系统音量为唯一来源，不用存档覆盖
+            volume = Double(AVAudioSession.sharedInstance().outputVolume)
             isShuffle = snap.isShuffle
             repeatMode = snap.repeatMode
             webdavCacheMap = snap.webdavCacheMap

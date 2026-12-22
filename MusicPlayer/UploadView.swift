@@ -32,6 +32,32 @@ struct UploadView: View {
                             .foregroundStyle(state.lanServer.isRunning ? Theme.green : Theme.sub)
                     }
 
+                    // 未创建 / 未进入分类时的锁定提示
+                    if !state.hasEnteredCategory {
+                        VStack(spacing: 10) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "lock.fill").foregroundStyle(Theme.accent)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("请先新建并进入分类").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                    Text("没有分类时无法开启上传服务，避免上传的音乐无处归属")
+                                        .font(.caption).foregroundStyle(Theme.sub)
+                                }
+                                Spacer()
+                            }
+                            Button {
+                                state.selectedTab = 2
+                            } label: {
+                                Text("去新建分类")
+                                    .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity).padding(.vertical, 10)
+                                    .background(Theme.gradient()).clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                        }
+                        .padding(14)
+                        .background(Theme.card2)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+
                     // 当前分类（点击切换）
                     Button { state.showCategoryPickerForImport = true } label: {
                         HStack(spacing: 10) {
@@ -91,21 +117,30 @@ struct UploadView: View {
                         .background(Theme.card2)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
 
-                        // 开启/关闭服务
+                        // 开启/关闭服务（即时状态反馈）
                         Button {
-                            if state.lanServer.isRunning { state.lanServer.stop() }
-                            else { state.lanServer.start() }
+                            if state.lanServer.isRunning || state.lanServer.isStarting {
+                                state.lanServer.stop()
+                            } else {
+                                state.lanServer.start()
+                            }
                         } label: {
                             HStack {
-                                Image(systemName: state.lanServer.isRunning ? "stop.circle" : "play.circle.fill")
-                                Text(state.lanServer.isRunning ? "关闭服务" : "开启服务")
+                                if state.lanServer.isStarting {
+                                    ProgressView().tint(.white)
+                                } else {
+                                    Image(systemName: state.lanServer.isRunning ? "stop.circle" : "play.circle.fill")
+                                }
+                                Text(state.lanServer.isStarting ? "开启中…"
+                                     : (state.lanServer.isRunning ? "关闭服务" : "开启服务"))
                             }
                             .font(.headline).foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
-                            .background(state.lanServer.isRunning ? AnyShapeStyle(Theme.red) : AnyShapeStyle(Theme.gradient()))
+                            .background((state.lanServer.isRunning ? AnyShapeStyle(Theme.red) : AnyShapeStyle(Theme.gradient())))
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                         }
+                        .disabled(!state.hasEnteredCategory)
 
                         Text(state.lanServer.lastMessage.isEmpty
                              ? "开启后，同一 Wi-Fi 的设备用浏览器访问上面的地址即可上传"
@@ -159,6 +194,8 @@ struct UploadView: View {
                             .padding(.vertical, 22)
                         }
                         .buttonStyle(.plain)
+                        .disabled(!state.hasEnteredCategory)
+                        .opacity(state.hasEnteredCategory ? 1 : 0.45)
                         .background(Theme.card2.opacity(0.4))
                         .clipShape(RoundedRectangle(cornerRadius: 14))
                         .overlay(
@@ -186,9 +223,10 @@ struct UploadView: View {
                 if let cid = state.currentCategoryId {
                     state.importFiles(urls, to: cid)
                 } else {
-                    state.toastMessage = "请先选择分类"
+                    state.toastMessage = "请先创建并进入一个分类"
                 }
             }
+            .presentationBackground(Theme.bg)
         }
         .sheet(isPresented: $state.showCategoryPickerForImport) {
             ImportCategoryPicker()
@@ -197,7 +235,7 @@ struct UploadView: View {
     }
 }
 
-// 导入时切换分类
+// 导入时切换分类（深色背景，避免系统 List 白色单元格）
 private struct ImportCategoryPicker: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) var dismiss
@@ -206,36 +244,59 @@ private struct ImportCategoryPicker: View {
         NavigationStack {
             ZStack {
                 Theme.bg.ignoresSafeArea()
-                List {
-                    ForEach(state.categories) { cat in
-                        HStack {
-                            Image(systemName: "folder.fill").foregroundStyle(Theme.accent)
-                            Text(cat.name).foregroundStyle(.white)
-                            Spacer()
-                            if state.currentCategoryId == cat.id {
-                                Image(systemName: "checkmark").foregroundStyle(Theme.green)
+                ScrollView {
+                    VStack(spacing: 10) {
+                        ForEach(state.categories) { cat in
+                            Button {
+                                state.enterCategory(cat.id)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: cat.source == .webdav ? "server.rack" : "folder.fill")
+                                        .foregroundStyle(Theme.accent)
+                                    Text(cat.name).foregroundStyle(.white)
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    if state.currentCategoryId == cat.id {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(Theme.green)
+                                    }
+                                }
+                                .padding(14)
+                                .background(state.currentCategoryId == cat.id
+                                            ? Theme.accent.opacity(0.16) : Theme.card)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .stroke(state.currentCategoryId == cat.id
+                                                ? Theme.accent.opacity(0.5) : .clear, lineWidth: 1)
+                                )
                             }
+                            .buttonStyle(.plain)
                         }
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            state.enterCategory(cat.id)
-                            dismiss()
+                        if state.categories.isEmpty {
+                            VStack(spacing: 10) {
+                                Image(systemName: "folder.badge.plus")
+                                    .font(.system(size: 36)).foregroundStyle(Theme.sub)
+                                Text("还没有分类，请先在「音乐分类」中新建")
+                                    .font(.caption).foregroundStyle(Theme.sub)
+                            }
+                            .frame(maxWidth: .infinity).padding(.vertical, 40)
                         }
                     }
-                    if state.categories.isEmpty {
-                        Text("还没有分类，请先在「音乐分类」中新建")
-                            .foregroundStyle(Theme.sub)
-                    }
-                }
-                .scrollContentBackground(.hidden)
-                .navigationTitle("选择导入分类")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("完成") { dismiss() }.foregroundStyle(Theme.accent)
-                    }
+                    .padding(16)
                 }
             }
+            .navigationTitle("选择导入分类")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(Theme.bg, for: .navigationBar)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }.foregroundStyle(Theme.accent)
+                }
+            }
+            .presentationBackground(Theme.bg)
         }
     }
 }

@@ -6,6 +6,8 @@
 //
 
 import SwiftUI
+import MediaPlayer
+import UIKit
 
 struct NowPlayingView: View {
     @EnvironmentObject var state: AppState
@@ -124,12 +126,13 @@ struct NowPlayingView: View {
                     }
                     .padding(.vertical, 4)
 
-                    // 音量（自定义滑块，避免 ScrollView 手势抢占导致拖动无效）
+                    // 音量：系统音量滑块，与手机物理音量键实时同步且调节真实生效
                     HStack(spacing: 12) {
                         Image(systemName: state.volume <= 0.01 ? "speaker.slash.fill" : "speaker.wave.2.fill")
                             .foregroundStyle(Theme.sub)
                             .frame(width: 20)
-                        VolumeBar()
+                        SystemVolumeSlider()
+                            .frame(height: 32)
                         Image(systemName: "speaker.fill")
                             .foregroundStyle(Theme.sub)
                             .frame(width: 20)
@@ -155,40 +158,37 @@ struct NowPlayingView: View {
     }
 }
 
-// 高优先级手势音量滑块，保证在 ScrollView 内也能正常调节
-private struct VolumeBar: View {
-    @EnvironmentObject var state: AppState
-
-    var body: some View {
-        GeometryReader { geo in
-            let trackHeight: CGFloat = 6
-            let knob: CGFloat = 18
-            let width = max(0, geo.size.width - knob)
-            let x = width * state.volume
-
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Theme.card2)
-                    .frame(height: trackHeight)
-                Capsule()
-                    .fill(Theme.gradient())
-                    .frame(width: max(trackHeight, x + knob / 2), height: trackHeight)
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: knob, height: knob)
-                    .offset(x: x)
-                    .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
+// 系统音量滑块：直接控制手机系统音量，与音量键双向同步
+private struct SystemVolumeSlider: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let view = MPVolumeView(frame: .zero)
+        view.showsRouteButton = false
+        view.showsVolumeSlider = true
+        view.backgroundColor = .clear
+        for sub in view.subviews {
+            if let slider = sub as? UISlider {
+                slider.minimumTrackTintColor = UIColor(hex: "7C8CFF")
+                slider.maximumTrackTintColor = UIColor(hex: "2A3042")
+                slider.thumbTintColor = .white
+                slider.isContinuous = true
             }
-            .frame(height: 28)
-            .contentShape(Rectangle())
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        let ratio = Double(value.location.x / max(1, width))
-                        state.setVolume(ratio)
-                    }
-            )
         }
-        .frame(height: 28)
+        return view
+    }
+
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
+}
+
+private extension UIColor {
+    convenience init(hex: String) {
+        let h = hex.replacingOccurrences(of: "#", with: "")
+        var rgb: UInt64 = 0
+        Scanner(string: h).scanHexInt64(&rgb)
+        self.init(
+            red: CGFloat((rgb >> 16) & 0xFF) / 255,
+            green: CGFloat((rgb >> 8) & 0xFF) / 255,
+            blue: CGFloat(rgb & 0xFF) / 255,
+            alpha: 1
+        )
     }
 }

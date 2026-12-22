@@ -16,15 +16,19 @@ import Glibc
 
 class LANServer: ObservableObject {
     @Published var isRunning = false
+    @Published var isStarting = false
     @Published var localIP: String = ""
     @Published var port: UInt16 = 80
     @Published var uploadProgress: Double = 0      // 0...1
     @Published var uploadingName: String = ""
     @Published var lastMessage: String = ""
+    @Published var uploadEnabled: Bool = false     // 必须已新建并进入分类才允许上传
 
     var onFileUploaded: ((URL) -> Void)?
 
     private var listener: NWListener?
+    private var sessionID: UInt64 = 0              // 防止旧 listener 回调覆盖新状态
+    private var startWatchdog: DispatchWorkItem?
     private let queue = DispatchQueue(label: "com.muyin.lanserver", qos: .utility)
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "com.muyin.netmonitor", qos: .utility)
@@ -91,69 +95,145 @@ class LANServer: ObservableObject {
         return fallback
     }
 
-    // MARK: - 启动 / 停止
+    // MARK: - 启动 / 停止（即时反馈 + 会话令牌防竞态）
     func start() {
+        guard !isStarting, !isRunning else { return }
+        guard uploadEnabled else {
+            lastMessage = "请先新建并进入一个分类，再开启上传服务"
+            return
+        }
+        // 立刻给按钮反馈，不等待网络层
+        isStarting = true
+        lastMessage = "正在开启服务…"
         refreshIP()
-        startOnPort(80, allowFallback: true)
+        sessionID &+= 1
+        let mySession = sessionID
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            let ip = Self.wifiIPAddress()
+            DispatchQueue.main.async {
+                if self.sessionID == mySession { self.localIP = ip ?? "" }
+            }
+            self.startOnPort(80, allowFallback: true, session: mySession)
+        }
     }
 
-    private func startOnPort(_ targetPort: UInt16, allowFallback: Bool) {
-        guard let nwPort = NWEndpoint.Port(rawValue: targetPort) else {
-            lastMessage = "端口无效"
-            return
-        }
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        do {
-            listener = try NWListener(using: params, on: nwPort)
-        } catch {
-            if allowFallback && targetPort == 80 {
-                startOnPort(8080, allowFallback: false)
+    private func startOnPort(_ targetPort: UInt16, allowFallback: Bool, session: UInt64) {
+        queue.async { [weak self] in
+            guard let self = self, self.sessionID == session else { return }
+            guard let nwPort = NWEndpoint.Port(rawValue: targetPort) else {
+                DispatchQueue.main.async {
+                    guard self.sessionID == session else { return }
+                    self.isStarting = false
+                    self.lastMessage = "端口无效"
+                }
                 return
             }
-            lastMessage = "启动失败：\(error.localizedDescription)"
-            return
-        }
-        listener?.newConnectionHandler = { [weak self] connection in
-            guard let self = self else { return }
-            self.handle(connection: connection)
-        }
-        listener?.stateUpdateHandler = { [weak self] state in
-            DispatchQueue.main.async {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            let newListener: NWListener
+            do {
+                newListener = try NWListener(using: params, on: nwPort)
+            } catch {
+                self.handleStartFailure(error, targetPort: targetPort, allowFallback: allowFallback, session: session)
+                return
+            }
+            self.listener = newListener
+            newListener.newConnectionHandler = { [weak self] connection in
+                guard let self = self, self.sessionID == session else { connection.cancel(); return }
+                self.handle(connection: connection)
+            }
+            newListener.stateUpdateHandler = { [weak self] state in
+                guard let self = self else { return }
                 switch state {
                 case .ready:
-                    self?.port = targetPort
-                    self?.isRunning = true
-                    self?.refreshIP()
-                    self?.lastMessage = targetPort == 80
-                        ? "服务已开启（80 端口，地址无需输入端口号）"
-                        : "服务已开启（端口 \(targetPort)）"
-                case .failed(let err):
-                    // iOS 禁止普通 App 绑定 80 端口时自动回退到 8080
-                    if allowFallback && targetPort == 80 {
-                        self?.listener?.cancel()
-                        self?.listener = nil
-                        self?.startOnPort(8080, allowFallback: false)
-                        return
+                    DispatchQueue.main.async {
+                        guard self.sessionID == session else {
+                            newListener.stateUpdateHandler = nil
+                            newListener.cancel()
+                            return
+                        }
+                        self.startWatchdog?.cancel()
+                        self.startWatchdog = nil
+                        self.port = targetPort
+                        self.isStarting = false
+                        self.isRunning = true
+                        self.refreshIP()
+                        self.lastMessage = targetPort == 80
+                            ? "服务已开启：\(self.serverURL)（无需输入端口号）"
+                            : "服务已开启：\(self.serverURL)（80 端口不可用，已自动切换）"
                     }
-                    self?.isRunning = false
-                    self?.lastMessage = "服务出错：\(err.localizedDescription)"
+                case .failed(let err):
+                    self.handleStartFailure(err, targetPort: targetPort, allowFallback: allowFallback, session: session)
                 case .cancelled:
-                    self?.isRunning = false
+                    break
                 default:
                     break
                 }
             }
+            newListener.start(queue: self.queue)
+
+            // 看门狗：若 5 秒仍未就绪则给出明确失败提示，避免按钮一直卡在「开启中」
+            let wd = DispatchWorkItem { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self = self, self.sessionID == session, self.isStarting else { return }
+                    self.isStarting = false
+                    self.isRunning = false
+                    self.listener?.stateUpdateHandler = nil
+                    let old = self.listener
+                    self.listener = nil
+                    self.queue.async { old?.cancel() }
+                    self.lastMessage = "服务启动超时，请检查 Wi-Fi 后重试"
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.sessionID == session else { return }
+                self.startWatchdog = wd
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: wd)
+            }
         }
-        listener?.start(queue: queue)
+    }
+
+    private func handleStartFailure(_ error: Error, targetPort: UInt16, allowFallback: Bool, session: UInt64) {
+        if allowFallback && targetPort == 80 {
+            // iOS 禁止绑定 80 端口时自动回退到 8080
+            queue.async { [weak self] in
+                guard let self = self, self.sessionID == session else { return }
+                self.listener?.stateUpdateHandler = nil
+                self.listener?.cancel()
+                self.listener = nil
+                self.startOnPort(8080, allowFallback: false, session: session)
+            }
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.sessionID == session else { return }
+            self.startWatchdog?.cancel()
+            self.startWatchdog = nil
+            self.isStarting = false
+            self.isRunning = false
+            self.listener?.stateUpdateHandler = nil
+            let old = self.listener
+            self.listener = nil
+            self.queue.async { old?.cancel() }
+            self.lastMessage = "服务启动失败：\(error.localizedDescription)"
+        }
     }
 
     func stop() {
-        listener?.cancel()
+        // 立刻切换状态并作废旧会话，保证「关闭」按钮即时生效
+        sessionID &+= 1
+        startWatchdog?.cancel()
+        startWatchdog = nil
+        let old = listener
         listener = nil
+        old?.stateUpdateHandler = nil
+        queue.async { old?.cancel() }
+        isStarting = false
         isRunning = false
         port = 80
         uploadProgress = 0
+        uploadingName = ""
         lastMessage = "服务已停止"
     }
 
@@ -205,6 +285,15 @@ class LANServer: ObservableObject {
 
     private func finishAndRespond(connection: NWConnection, buffer: Data?, header: String) {
         let isUpload = header.hasPrefix("POST")
+        // 未创建 / 未进入分类时，服务端直接拒绝上传，避免「上传成功但无内容」
+        if isUpload && !uploadEnabled {
+            let bodyString = "{\"ok\":false,\"message\":\"请先在 App 中新建并进入分类\"}"
+            let response = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(bodyString.utf8.count)\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n\(bodyString)"
+            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+            return
+        }
         var succeeded = true
         if isUpload, let data = buffer, let headerEnd = Self.findHeaderEnd(in: data), headerEnd + 4 <= data.count {
             let body = data.subdata(in: (headerEnd + 4)..<data.count)
@@ -213,7 +302,7 @@ class LANServer: ObservableObject {
 
         let bodyString = isUpload
             ? "{\"ok\":\(succeeded ? "true" : "false"),\"message\":\"\(succeeded ? "上传成功" : "上传失败")\"}"
-            : Self.uploadPageHTML()
+            : (uploadEnabled ? Self.uploadPageHTML() : Self.lockedPageHTML())
         let contentType = isUpload ? "application/json; charset=utf-8" : "text/html; charset=utf-8"
         let response = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nContent-Length: \(bodyString.utf8.count)\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n\(bodyString)"
         let respData = Data(response.utf8)
@@ -335,6 +424,25 @@ class LANServer: ObservableObject {
         guard bodyEnd > bodyStart else { return nil }
         let fileData = part.subdata(in: bodyStart..<bodyEnd)
         return (filename, fileData)
+    }
+
+    // MARK: - 未选择分类时的锁定提示页
+    private static func lockedPageHTML() -> String {
+        """
+        <!DOCTYPE html>
+        <html lang="zh-CN"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>慕音 · 音乐导入</title>
+        <style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+        background:#0B0D14;color:#fff;font-family:-apple-system,sans-serif;padding:24px}
+        .card{max-width:420px;background:#161A26;border:1px solid #2A3042;border-radius:20px;padding:32px;text-align:center}
+        h1{font-size:22px;margin:12px 0}p{color:#8A90A6;font-size:14px;line-height:1.6}</style>
+        </head><body><div class="card">
+        <div style="font-size:44px">&#128274;</div>
+        <h1>尚未选择导入分类</h1>
+        <p>请先在「慕音」App 的「音乐分类」中新建分类，<br>并在「音乐导入」页选中该分类后再开启上传服务。</p>
+        </div></body></html>
+        """
     }
 
     // MARK: - 上传网页（待上传列表 + 每文件独立进度条）

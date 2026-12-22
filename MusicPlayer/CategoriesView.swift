@@ -11,6 +11,7 @@ struct CategoriesView: View {
     @EnvironmentObject var state: AppState
     @State private var showNewCategory = false
     @State private var enteredCategoryId: UUID? = nil
+    @State private var editingCategory: Category? = nil
 
     private var enteredBinding: Binding<Bool> {
         Binding(
@@ -79,7 +80,7 @@ struct CategoriesView: View {
                                 isCurrent: state.currentCategoryId == cat.id,
                                 isLoading: state.webdavLoadingCategoryId == cat.id,
                                 onTap: { enteredCategoryId = cat.id },
-                                onEnter: { state.enterCategory(cat.id) },
+                                onEdit: { editingCategory = cat },
                                 onReload: {
                                     if cat.source == .webdav { state.reloadWebDAVCategory(cat.id) }
                                 },
@@ -106,16 +107,25 @@ struct CategoriesView: View {
                         )
                     }
 
-                    Text("点击分类名称进入音乐列表 · 仅空分类可删除")
+                    Text("点击分类名称查看音乐列表 · 点击「修改」编辑名称或 WebDAV 配置 · 仅空分类可删除")
                         .font(.caption).foregroundStyle(Theme.sub.opacity(0.8))
                 }
                 .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
             }
         }
-        .sheet(isPresented: $showNewCategory) { newCategorySheet }
+        .sheet(isPresented: $showNewCategory) {
+            newCategorySheet
+                .presentationBackground(Theme.bg)
+        }
+        .sheet(item: $editingCategory) { cat in
+            NewCategorySheet(editing: cat)
+                .environmentObject(state)
+                .presentationBackground(Theme.bg)
+        }
         .sheet(isPresented: enteredBinding) {
             CategorySongsView(categoryId: enteredCategoryId ?? UUID())
                 .environmentObject(state)
+                .presentationBackground(Theme.bg)
         }
     }
 
@@ -125,10 +135,12 @@ struct CategoriesView: View {
     }
 }
 
-// MARK: - 新建分类（选择类型 + WebDAV 配置）
+// MARK: - 新建 / 修改分类（选择类型 + WebDAV 配置）
 private struct NewCategorySheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) var dismiss
+
+    let editing: Category?
 
     @State private var name = ""
     @State private var type: CategorySource = .local
@@ -140,6 +152,22 @@ private struct NewCategorySheet: View {
     @State private var useHTTPS = false
     @State private var testing = false
     @State private var resultMessage = ""
+
+    init(editing: Category? = nil) {
+        self.editing = editing
+        if let cat = editing {
+            _name = State(initialValue: cat.name)
+            _type = State(initialValue: cat.source)
+            if let cfg = cat.webdav {
+                _host = State(initialValue: cfg.host)
+                _port = State(initialValue: String(cfg.port))
+                _path = State(initialValue: cfg.path)
+                _username = State(initialValue: cfg.username)
+                _password = State(initialValue: cfg.password)
+                _useHTTPS = State(initialValue: cfg.useHTTPS)
+            }
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -161,7 +189,9 @@ private struct NewCategorySheet: View {
                             Text("分类类型").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                             HStack(spacing: 10) {
                                 typeButton(t: .local, title: "本地分类", icon: "folder.fill")
+                                    .disabled(editing != nil)
                                 typeButton(t: .webdav, title: "WebDAV 分类库", icon: "server.rack")
+                                    .disabled(editing != nil)
                             }
                         }
 
@@ -238,7 +268,7 @@ private struct NewCategorySheet: View {
                         } label: {
                             HStack {
                                 if testing { ProgressView().tint(.white) }
-                                Text(testing ? "连接中…" : (type == .webdav ? "连接并创建分类库" : "创建分类"))
+                                Text(testing ? "连接中…" : buttonTitle)
                                     .font(.headline)
                             }
                             .foregroundStyle(.white)
@@ -250,15 +280,23 @@ private struct NewCategorySheet: View {
                     .padding(20)
                 }
             }
-            .navigationTitle("新建分类")
+            .navigationTitle(editing != nil ? "修改分类" : "新建分类")
             .navigationBarTitleDisplayMode(.inline)
             .scrollDismissesKeyboard(.interactively)
+            .presentationBackground(Theme.bg)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }.foregroundStyle(Theme.sub)
                 }
             }
         }
+    }
+
+    private var buttonTitle: String {
+        if editing != nil {
+            return type == .webdav ? "连接并保存修改" : "保存修改"
+        }
+        return type == .webdav ? "连接并创建分类库" : "创建分类"
     }
 
     private var previewURL: String {
@@ -309,23 +347,32 @@ private struct NewCategorySheet: View {
     private func createCategory() {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if type == .local {
+        if let editing = editing {
+            // 修改已有分类
+            if type == .local {
+                state.updateCategory(id: editing.id, name: trimmed)
+                dismiss()
+            } else {
+                guard let config = makeConfig() else { return }
+                testing = true
+                resultMessage = ""
+                state.updateWebDAVCategory(id: editing.id, name: trimmed, config: config) { ok, msg in
+                    DispatchQueue.main.async {
+                        testing = false
+                        resultMessage = (ok ? "成功：" : "") + msg
+                        if ok {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { dismiss() }
+                        }
+                    }
+                }
+            }
+        } else if type == .local {
             state.addCategory(name: trimmed)
             dismiss()
         } else {
-            let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !h.isEmpty else {
-                resultMessage = "请填写主机地址"
-                return
-            }
+            guard let config = makeConfig() else { return }
             testing = true
             resultMessage = ""
-            let config = WebDAVConfig(host: h,
-                                      port: Int(port.trimmingCharacters(in: .whitespaces)) ?? 80,
-                                      path: path.trimmingCharacters(in: .whitespaces),
-                                      username: username,
-                                      password: password,
-                                      useHTTPS: useHTTPS)
             state.addWebDAVCategory(name: trimmed, config: config) { ok, _, msg in
                 DispatchQueue.main.async {
                     testing = false
@@ -336,6 +383,20 @@ private struct NewCategorySheet: View {
                 }
             }
         }
+    }
+
+    private func makeConfig() -> WebDAVConfig? {
+        let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !h.isEmpty else {
+            resultMessage = "请填写主机地址"
+            return nil
+        }
+        return WebDAVConfig(host: h,
+                            port: Int(port.trimmingCharacters(in: .whitespaces)) ?? 80,
+                            path: path.trimmingCharacters(in: .whitespaces),
+                            username: username,
+                            password: password,
+                            useHTTPS: useHTTPS)
     }
 }
 
@@ -475,7 +536,7 @@ private struct CategoryRow: View {
     let isCurrent: Bool
     let isLoading: Bool
     let onTap: () -> Void
-    let onEnter: () -> Void
+    let onEdit: () -> Void
     let onReload: () -> Void
     let onDelete: () -> Void
 
@@ -499,7 +560,7 @@ private struct CategoryRow: View {
                                     .background(Theme.accent.opacity(0.12)).clipShape(Capsule())
                             }
                         }
-                        Text("\(category.songs.count) 首歌曲 · 点击进入")
+                        Text("\(category.songs.count) 首歌曲 · 点击查看列表")
                             .font(.caption).foregroundStyle(Theme.sub)
                     }
                     Spacer()
@@ -523,10 +584,10 @@ private struct CategoryRow: View {
                         .background(Theme.accent.opacity(0.1)).clipShape(Circle())
                 }
             }
-            // 设为当前
-            Button(action: onEnter) {
-                Image(systemName: "arrow.right.circle")
-                    .font(.title3).foregroundStyle(Theme.accent)
+            // 修改分类（名称 / WebDAV 配置）
+            Button(action: onEdit) {
+                Image(systemName: "square.and.pencil")
+                    .font(.subheadline).foregroundStyle(Theme.accent)
                     .frame(width: 32, height: 32)
                     .background(Theme.accent.opacity(0.1)).clipShape(Circle())
             }
