@@ -121,31 +121,31 @@ class AppState: ObservableObject {
             self.togglePlay()
             return .success
         }
-        if let t = play { remoteTargets.append(t) }
+        remoteTargets.append(play)
         let pause = center.pauseCommand.addTarget { [weak self] _ in
             guard let self = self, self.isPlaying else { return .commandFailed }
             self.togglePlay()
             return .success
         }
-        if let t = pause { remoteTargets.append(t) }
+        remoteTargets.append(pause)
         let toggle = center.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let self = self, self.currentSong != nil else { return .commandFailed }
             self.togglePlay()
             return .success
         }
-        if let t = toggle { remoteTargets.append(t) }
+        remoteTargets.append(toggle)
         let next = center.nextTrackCommand.addTarget { [weak self] _ in
             guard let self = self, self.currentSong != nil else { return .commandFailed }
             self.playNext()
             return .success
         }
-        if let t = next { remoteTargets.append(t) }
+        remoteTargets.append(next)
         let prev = center.previousTrackCommand.addTarget { [weak self] _ in
             guard let self = self, self.currentSong != nil else { return .commandFailed }
             self.playPrevious()
             return .success
         }
-        if let t = prev { remoteTargets.append(t) }
+        remoteTargets.append(prev)
         let seek = center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let self = self,
                   let e = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
@@ -153,7 +153,7 @@ class AppState: ObservableObject {
             self.seek(to: dur > 0 ? e.positionTime / dur : 0)
             return .success
         }
-        if let t = seek { remoteTargets.append(t) }
+        remoteTargets.append(seek)
     }
 
     /// 中断（来电等）结束后自动恢复播放；切后台时重新激活音频会话并刷新媒体信息
