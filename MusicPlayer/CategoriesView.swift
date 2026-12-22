@@ -651,8 +651,35 @@ struct CategorySongsView: View {
                 }
             }
         }
-        .onAppear { if isRemote { state.reloadWebDAVCategory(categoryId) } }
+        .onAppear {
+            if isRemote { state.reloadWebDAVCategory(categoryId) }
+            scheduleThumbnailBatch()
+        }
+        // 目录/排序/文件列表变化：中断上一目录在途任务，按新列表顺序重建缩略图
+        .onChange(of: thumbnailBatchKey) { _ in scheduleThumbnailBatch() }
         .sheet(isPresented: $showSettings) { settingsSheet }
+    }
+
+    /// 当前目录 + 排序 + 文件列表的唯一标识，用于感知切换目录
+    private var thumbnailBatchKey: String {
+        let path = isRemote ? state.webdavPathText(categoryId) : "local"
+        let ids = sortedSongs.map { $0.id.uuidString }.joined(separator: ",")
+        return "\(path)|\(sortMode)|\(ids)"
+    }
+
+    /// 中断旧批次并按当前列表顺序批量调度：10 线程并发，已缓存文件跳过不重复生成
+    private func scheduleThumbnailBatch() {
+        guard viewMode == 1 else { return }
+        let store = ThumbnailStore.shared
+        store.beginNewDirectory()
+        let items: [(key: String, source: (url: URL, headers: [String: String]))] = sortedSongs.compactMap { song in
+            guard song.isVideo else { return nil }
+            guard let source = state.thumbnailSource(for: song) else { return nil }
+            let key = ThumbnailStore.cacheKey(for: song)
+            guard store.image(for: key) == nil else { return nil }  // 已缓存跳过
+            return (key, source)
+        }
+        store.enqueueOrdered(items)
     }
 
     // MARK: - 列表显示设置弹窗（深色卡片，避免系统 List 在浅色模式白底白字）
@@ -787,25 +814,42 @@ struct CategorySongsView: View {
         }
     }
 
-    // MARK: - 网格单元
+    // MARK: - 网格单元（文件夹 / 音频 / 视频统一骨架：固定尺寸 + 背景层 + 圆角 + 文件名两行居中）
+    /// 统一的图片区容器：显式像素尺寸，杜绝 aspectRatio 在滚动视图里被图片固有尺寸撑歪
+    private func gridMediaArea<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        ZStack {
+            Rectangle().fill(Theme.card2)   // 卡片背景层保留（文件夹/无封面时可见）
+            content()
+        }
+        .frame(width: GridMetrics.cardWidth, height: GridMetrics.imageHeight)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .clipped()
+    }
+
+    /// 统一文件名区：固定宽度、两行居中，避免长短名称导致列宽不齐
+    private func gridCaption(_ name: String, isCurrent: Bool = false) -> some View {
+        VStack(spacing: 2) {
+            Text(name)
+                .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                .lineLimit(2).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            if isCurrent {
+                Text("正在播放").font(.caption2).foregroundStyle(Theme.green)
+            }
+        }
+        // 固定高度：1 行 / 2 行文件名不会造成卡片高低差，同一行所有卡片整齐对齐
+        .frame(width: GridMetrics.cardWidth, height: 36, alignment: .top)
+    }
+
     private func folderGridCell(_ item: WebDAVItem) -> some View {
         Button { state.enterWebDAVFolder(categoryId, item: item) } label: {
-            // 与视频/音频卡片一致的简约卡片式：图片区 16:9、文件夹图标居中、无紫色背景
             VStack(spacing: 8) {
-                ZStack {
+                gridMediaArea {
                     Image(systemName: "folder.fill")
                         .font(.system(size: 44))
                         .foregroundStyle(Theme.accent.opacity(0.85))
                 }
-                .frame(maxWidth: .infinity)
-                .aspectRatio(16 / 9, contentMode: .fill)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .clipped()
-
-                Text(item.name).font(.caption.weight(.semibold)).foregroundStyle(.white)
-                    .lineLimit(2).multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .center)
+                gridCaption(item.name)
             }
         }
         .buttonStyle(.plain)
@@ -813,40 +857,24 @@ struct CategorySongsView: View {
 
     private func songGridCell(_ song: Song) -> some View {
         let isCurrent = state.currentSong?.id == song.id
-        // 卡片式：图片铺满圆角卡片，无边框、无额外背景；文件名居中显示在下方（最多两行）
         return VStack(spacing: 8) {
-            ZStack(alignment: .bottomTrailing) {
-                if song.isVideo {
-                    VideoThumbnail(song: song)
-                } else if let img = state.artwork(for: song) {
-                    Image(uiImage: img).resizable().scaledToFill()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
-                } else {
-                    ZStack {
-                        Rectangle().fill(Theme.card2)
+            gridMediaArea {
+                ZStack(alignment: .bottomTrailing) {
+                    if song.isVideo {
+                        VideoThumbnail(song: song)
+                    } else if let img = state.artwork(for: song) {
+                        Image(uiImage: img).resizable().scaledToFill()
+                            .frame(width: GridMetrics.cardWidth, height: GridMetrics.imageHeight).clipped()
+                    } else {
                         Image(systemName: "music.note").font(.system(size: 34)).foregroundStyle(Theme.sub)
                     }
-                }
-                if song.isVideo {
-                    Image(systemName: "play.circle.fill").font(.title2).foregroundStyle(.white)
-                        .shadow(radius: 3).padding(8)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .aspectRatio(16 / 9, contentMode: .fill)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .clipped()
-
-            VStack(spacing: 2) {
-                Text(song.title)
-                    .font(.caption.weight(.semibold)).foregroundStyle(.white)
-                    .lineLimit(2).multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                if isCurrent {
-                    Text("正在播放").font(.caption2).foregroundStyle(Theme.green)
+                    if song.isVideo {
+                        Image(systemName: "play.circle.fill").font(.title2).foregroundStyle(.white)
+                            .shadow(radius: 3).padding(8)
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .center)
+            gridCaption(song.title, isCurrent: isCurrent)
         }
         .contentShape(Rectangle())
         .onTapGesture { state.playFromList(song, categoryId: categoryId, queue: sortedSongs) }
@@ -863,16 +891,39 @@ struct CategorySongsView: View {
     }
 }
 
+// MARK: - 网格卡片统一尺寸（本地音频 / 网络视频 / 文件夹三者完全一致，锁定列宽与图片高度）
+private enum GridMetrics {
+    static let horizontalPadding: CGFloat = 20
+    static let spacing: CGFloat = 10
+    /// 2 列等宽卡片：屏宽 - 左右内边距 - 列间距，再除以 2
+    static var cardWidth: CGFloat {
+        (UIScreen.main.bounds.width - horizontalPadding * 2 - spacing) / 2
+    }
+    /// 图片区固定 16:9 高度（显式像素，避免 aspectRatio 在滚动视图中被图片固有尺寸撑歪）
+    static var imageHeight: CGFloat { cardWidth * 9 / 16 }
+}
+
 // MARK: - 视频缩略图共享缓存（内存 + 磁盘，按文件名匹配，生成后实时缓存）
 final class ThumbnailStore: ObservableObject {
     static let shared = ThumbnailStore()
     @Published var version: Int = 0
     private var cache: [String: UIImage] = [:]
-    private var inFlight: Set<String> = []
+    /// key -> 所属批次令牌；切换目录时递增令牌，旧批次结果一律作废
+    private var inFlight: [String: Int] = [:]
+    private var session: Int = 0
     private let lock = NSLock()
-    /// 并发队列 + 信号量：最多 4 路并行生成，避免几十个视频同时解码争抢资源导致整体变慢
+    /// 至少 10 路并行生成网络/本地视频缩略图
     private let queue = DispatchQueue(label: "thumb.gen", qos: .userInitiated, attributes: .concurrent)
-    private let concurrency = DispatchSemaphore(value: 4)
+    private let concurrency = DispatchSemaphore(value: 10)
+
+    /// 统一缓存 key：以文件名为准（不含路径），同名文件复用、改名自动失效重生成
+    static func cacheKey(for song: Song) -> String {
+        let name: String
+        if let f = song.fileName { name = (f as NSString).lastPathComponent }
+        else if let r = song.remoteURL { name = (r as NSString).lastPathComponent }
+        else { name = song.title }
+        return name.utf8.map { String(format: "%02x", $0) }.joined()
+    }
 
     /// 卡片缩略图像素尺寸：网格卡片 16:9，按 @2x 约 360×203，避免生成过大图导致显示异常/内存浪费
     private static let thumbPixelSize = CGSize(width: 360, height: 203)
@@ -899,21 +950,55 @@ final class ThumbnailStore: ObservableObject {
         return nil
     }
 
-    func generate(key: String, source: (url: URL, headers: [String: String])) {
-        // 磁盘/内存已有缓存则直接跳过（下次进入同一文件夹不会重复生成）
+    /// 切换目录：递增批次令牌，作废旧目录在途任务；随后按当前列表顺序重新调度（已缓存的自动跳过）
+    func beginNewDirectory() {
+        lock.lock()
+        session += 1
+        inFlight.removeAll()
+        lock.unlock()
+    }
+
+    /// 按列表顺序批量调度缩略图生成：并发 10 路，但入队顺序 = 用户看到的列表顺序
+    func enqueueOrdered(_ items: [(key: String, source: (url: URL, headers: [String: String]))]) {
+        lock.lock()
+        let token = session
+        lock.unlock()
+        for item in items {
+            generate(key: item.key, source: item.source, token: token)
+        }
+    }
+
+    private func generate(key: String,
+                          source: (url: URL, headers: [String: String]),
+                          token: Int) {
+        // 内存/磁盘已有缓存则直接跳过（下次进入同一文件夹不会重复生成）
         if image(for: key) != nil { return }
         lock.lock()
-        if inFlight.contains(key) { lock.unlock(); return }
-        inFlight.insert(key)
+        if inFlight[key] != nil { lock.unlock(); return }
+        inFlight[key] = token
         lock.unlock()
 
         queue.async {
             self.concurrency.wait()
             defer { self.concurrency.signal() }
 
+            // 批次校验：切换目录后旧任务直接丢弃，不写缓存、不刷新 UI
+            self.lock.lock()
+            let valid = (self.inFlight[key] == token && token == self.session)
+            self.lock.unlock()
+            guard valid else {
+                // 仅当仍属于本批次时才清理，避免误清新批次的同 key 标记
+                self.lock.lock()
+                if self.inFlight[key] == token { self.inFlight[key] = nil }
+                self.lock.unlock()
+                return
+            }
+
             // 二次检查：等待期间其它任务可能已生成
             if self.image(for: key) != nil {
-                DispatchQueue.main.async { self.lock.lock(); self.inFlight.remove(key); self.lock.unlock() }
+                self.lock.lock()
+                if self.inFlight[key] == token { self.inFlight[key] = nil }
+                self.lock.unlock()
                 return
             }
 
@@ -950,17 +1035,28 @@ final class ThumbnailStore: ObservableObject {
             }
             DispatchQueue.main.async {
                 self.lock.lock()
-                self.inFlight.remove(key)
-                if let result = result { self.cache[key] = result }
+                if self.inFlight[key] == token { self.inFlight[key] = nil }
+                if let result = result, token == self.session { self.cache[key] = result }
+                let stillValid = (token == self.session)
                 self.lock.unlock()
-                if result != nil { self.version += 1 }
+                if result != nil && stillValid { self.version += 1 }
             }
         }
+    }
+
+    /// cell 兜底：单张生成（使用当前批次令牌；批量调度已覆盖时会自动跳过）
+    func ensureGenerated(key: String, source: (url: URL, headers: [String: String])) {
+        if image(for: key) != nil { return }
+        lock.lock()
+        let token = session
+        lock.unlock()
+        generate(key: key, source: source, token: token)
     }
 
     /// 清空全部缩略图（内存 + 磁盘）
     func clearAll() {
         lock.lock()
+        session += 1
         cache.removeAll()
         inFlight.removeAll()
         lock.unlock()
@@ -977,17 +1073,7 @@ private struct VideoThumbnail: View {
     @ObservedObject private var store = ThumbnailStore.shared
     let song: Song
 
-    /// 缓存 key：以文件名称为准（不含路径），同名文件复用同一张缩略图，改名即失效自动重新生成
-    private var cacheKey: String {
-        let name = thumbnailFileName
-        return name.utf8.map { String(format: "%02x", $0) }.joined()
-    }
-
-    private var thumbnailFileName: String {
-        if let f = song.fileName { return (f as NSString).lastPathComponent }
-        if let r = song.remoteURL { return (r as NSString).lastPathComponent }
-        return song.title
-    }
+    private var cacheKey: String { ThumbnailStore.cacheKey(for: song) }
 
     var body: some View {
         ZStack {
@@ -1002,6 +1088,7 @@ private struct VideoThumbnail: View {
                 Image(systemName: "video.fill").font(.title2).foregroundStyle(Theme.accent.opacity(0.6))
             }
         }
+        // 尺寸完全交给父容器（网格 gridMediaArea / 列表 44×44），保证本地与网络、列表与网格一致
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { generate() }
     }
@@ -1009,7 +1096,7 @@ private struct VideoThumbnail: View {
     private func generate() {
         guard store.image(for: cacheKey) == nil,
               let source = state.thumbnailSource(for: song) else { return }
-        store.generate(key: cacheKey, source: source)
+        store.ensureGenerated(key: cacheKey, source: source)
     }
 }
 
